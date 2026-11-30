@@ -1445,3 +1445,7 @@ async def confirm_history(file:UploadFile=File(...),u:User=Depends(actor),s:Sess
   s.rollback();raise
  return {'created_sales':len(new_sales),'created_installments':created_installments,
          'skipped_sales':len(existing & set(sale_map)),'message':'Importação concluída.'}
+
+# New modules use the same authenticated tenant and database.
+from operations import install as install_operations
+install_operations(app, Base, engine, db, actor, User, audit)
