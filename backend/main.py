@@ -504,6 +504,12 @@ class SimulateIn(BaseModel):
 class PortalSetup(BaseModel): customer_id:str; password:str=Field(min_length=10)
 class PortalLogin(BaseModel): cpf:str; password:str; tenant_id:str
 
+@app.get('/dashboard/receipts')
+def dashboard_receipts(u:User=Depends(actor),s:Session=Depends(db)):
+ historical=historical_finance(s,u.tenant_id)
+ ps=s.scalars(select(Installment).where(Installment.tenant_id==u.tenant_id,Installment.status=='paid')).all()
+ return [{'amount':p.amount_cents,'date':p.paid_at.isoformat() if p.paid_at else None} for p in ps if p.id not in historical]+[{'amount':r.amount_cents,'date':r.paid_at.isoformat() if r.paid_at else None} for r in historical.values()]
+
 @app.get('/dashboard')
 def dashboard(u:User=Depends(actor),s:Session=Depends(db)):
  contracts=s.scalars(select(Contract).where(Contract.tenant_id==u.tenant_id)).all()
