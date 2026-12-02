@@ -1455,3 +1455,40 @@ async def confirm_history(file:UploadFile=File(...),u:User=Depends(actor),s:Sess
 # New modules use the same authenticated tenant and database.
 from operations import install as install_operations
 install_operations(app, Base, engine, db, actor, User, audit)
+
+# Temporary technical reset: disabled unless explicitly enabled in Render.
+class OperationalResetIn(BaseModel):
+ password: str = Field(min_length=1,max_length=512)
+ confirmation: str
+
+def reset_allowed(u):
+ return u.role=='admin' and bool(os.getenv('CANOG_RESET_ADMIN_EMAIL','').strip()) and u.email.lower()==os.getenv('CANOG_RESET_ADMIN_EMAIL','').strip().lower()
+
+@app.get('/technical/reset-status')
+def reset_status(u:User=Depends(actor)):
+ return {'enabled':reset_allowed(u)}
+
+@app.post('/technical/reset-operational')
+def reset_operational(body:OperationalResetIn,u:User=Depends(actor),s:Session=Depends(db)):
+ from sqlalchemy import delete, inspect
+ if not reset_allowed(u): raise HTTPException(403,'Limpeza técnica não autorizada')
+ if not pw_verify(body.password,u.password_hash): raise HTTPException(403,'Senha incorreta')
+ if body.confirmation!='APAGAR REGISTROS': raise HTTPException(400,'Confirmação incorreta')
+ tenant=u.tenant_id
+ names=['retail_movements','retail_orders','retail_products','collection_events','historical_receipts','historical_sales','documents','device_inspections','contract_legal_details','trade_ins','installments','portal_credentials','person_roles','contracts','devices','customers']
+ tables=Base.metadata.tables
+ actual=set(inspect(engine).get_table_names())
+ if not set(names).issubset(actual) or actual-set(tables)-{'alembic_version'}:
+  raise HTTPException(409,'Estrutura do banco diferente da esperada; limpeza cancelada')
+ counts={}
+ try:
+  for name in names:
+   t=tables[name]
+   condition=t.c.customer_id.in_(select(Customer.id).where(Customer.tenant_id==tenant)) if name=='person_roles' else t.c.tenant_id==tenant
+   counts[name]=s.execute(delete(t).where(condition)).rowcount
+  audit(s,u,'technical.operational_reset',tenant)
+  s.commit()
+ except Exception:
+  s.rollback()
+  raise HTTPException(409,'Limpeza cancelada; nenhuma exclusão confirmada')
+ return {'deleted':counts,'total':sum(counts.values())}
