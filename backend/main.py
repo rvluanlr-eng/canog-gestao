@@ -4,7 +4,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timedelta, timezone, date
 from typing import Optional
 import jwt
-from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, Form, Response
+from fastapi import Request, FastAPI, Depends, HTTPException, Header, UploadFile, File, Form, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, String, Integer, ForeignKey, DateTime, Numeric, Boolean, select, UniqueConstraint, Text, func
@@ -29,6 +29,34 @@ class User(Base):
  email:Mapped[str]=mapped_column(String(200),unique=True)
  password_hash:Mapped[str]=mapped_column(String(250))
  role:Mapped[str]=mapped_column(String(30),default='admin')
+class StaffAccess(Base):
+ __tablename__='staff_access'
+ user_id:Mapped[str]=mapped_column(ForeignKey('users.id'),primary_key=True)
+ name:Mapped[str]=mapped_column(String(160))
+ enabled:Mapped[bool]=mapped_column(Boolean,default=True)
+ permissions:Mapped[str]=mapped_column(Text,default='[]')
+ revision:Mapped[int]=mapped_column(Integer,default=0)
+
+MODULES={'simulator','customers','inventory','contracts','operations','finance','collections','documents','dashboard','reports'}
+def staff_route(path,method,p):
+ if path=='/auth/me': return True
+ if path=='/simulate': return 'simulator' in p
+ if path=='/customers': return bool(p & ({'customers','contracts','finance','collections','documents','operations'} if method=='GET' else {'customers'}))
+ if path.startswith('/customers/'): return 'customers' in p
+ if path=='/devices': return bool(p & ({'inventory','contracts'} if method=='GET' else {'inventory'}))
+ if path=='/contracts' and method=='GET': return bool(p & {'contracts','finance','collections','documents','dashboard'})
+ if path.startswith('/contracts/') and path.endswith('/documents'): return 'documents' in p
+ if path.startswith('/documents/'): return 'documents' in p
+ if path=='/contracts' or path.startswith('/contracts/'): return 'contracts' in p
+ if path=='/installments' and method=='GET': return bool(p & {'finance','collections','contracts','dashboard'})
+ if path.startswith('/installments/'): return 'finance' in p
+ if path.startswith('/collections/'): return 'collections' in p
+ if path.startswith('/operations'): return 'operations' in p or (method=='GET' and bool(p & {'dashboard','finance','reports'}))
+ if path.startswith('/dashboard'): return bool(p & {'dashboard','reports'})
+ if path.startswith('/reports/'): return 'reports' in p
+ if path=='/portal/access': return 'contracts' in p
+ return False
+
 class Customer(Base):
  __tablename__='customers'
  id:Mapped[str]=mapped_column(String(36),primary_key=True,default=lambda:str(uuid.uuid4()))
@@ -219,13 +247,18 @@ def pw_verify(password,stored):
   return hmac.compare_digest(candidate.hex(),digest)
  except (ValueError,TypeError): return False
 
-def actor(authorization:Optional[str]=Header(None),s:Session=Depends(db)):
+def actor(request:Request,authorization:Optional[str]=Header(None),s:Session=Depends(db)):
  if not SECRET: raise HTTPException(503,'JWT_SECRET não configurado')
  if not authorization or not authorization.startswith('Bearer '): raise HTTPException(401,'Token ausente')
  try: payload=jwt.decode(authorization[7:],SECRET,algorithms=['HS256'],audience='admin')
  except jwt.PyJWTError: raise HTTPException(401,'Token inválido')
  u=s.get(User,payload.get('sub'))
  if not u or u.tenant_id!=payload.get('tenant'): raise HTTPException(401,'Usuário inválido')
+ if u.role=='staff':
+  access=s.get(StaffAccess,u.id)
+  if not access or not access.enabled or payload.get('rev')!=access.revision: raise HTTPException(401,'Sessão encerrada')
+  if not staff_route(request.url.path,request.method,set(json.loads(access.permissions))): raise HTTPException(403,'Permissão insuficiente')
+ elif u.role!='admin': raise HTTPException(403,'Perfil inválido')
  return u
 
 def scoped(s,cls,identifier,u):
@@ -270,6 +303,7 @@ def validate_production_startup():
  errors=production_configuration_errors()
  if errors: raise RuntimeError('Configuração insegura de produção: '+ '; '.join(errors))
  PersonRole.__table__.create(engine,checkfirst=True)
+ StaffAccess.__table__.create(engine,checkfirst=True)
  provision_store_owner()
 
 @app.get('/health')
@@ -279,11 +313,13 @@ def login(body:Login,s:Session=Depends(db)):
  if not SECRET: raise HTTPException(503,'JWT_SECRET não configurado')
  u=s.scalar(select(User).where(User.email==body.email.lower().strip()))
  if not u or not pw_verify(body.password,u.password_hash): raise HTTPException(401,'Credenciais inválidas')
- token=jwt.encode({'sub':u.id,'tenant':u.tenant_id,'aud':'admin','exp':datetime.now(timezone.utc)+timedelta(hours=8)},SECRET,algorithm='HS256')
+ access=s.get(StaffAccess,u.id) if u.role=='staff' else None
+ if u.role=='staff' and (not access or not access.enabled): raise HTTPException(401,'Credenciais inválidas')
+ token=jwt.encode({'rev':access.revision if access else 0,'sub':u.id,'tenant':u.tenant_id,'aud':'admin','exp':datetime.now(timezone.utc)+timedelta(hours=8)},SECRET,algorithm='HS256')
  return {'access_token':token,'token_type':'bearer','role':u.role}
 @app.get('/collections/history')
 def collection_history(customer_id:Optional[str]=None,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  q=select(CollectionEvent).where(CollectionEvent.tenant_id==u.tenant_id)
  if customer_id:
   scoped(s,Customer,customer_id,u)
@@ -293,7 +329,7 @@ def collection_history(customer_id:Optional[str]=None,u:User=Depends(actor),s:Se
 
 @app.post('/collections/history',status_code=201)
 def add_collection_history(body:CollectionEventIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  if body.channel not in ('whatsapp','phone','other'): raise HTTPException(422,'Canal inválido')
  if body.outcome not in ('no_reply','promise','negotiation','payment_reported','contacted','other'): raise HTTPException(422,'Resultado inválido')
  scoped(s,Customer,body.customer_id,u)
@@ -333,12 +369,12 @@ def customers(u:User=Depends(actor),s:Session=Depends(db)):
  return [{'id':c.id,'name':c.name,'phone':c.phone,'cpf':c.cpf,'email':c.email,'address':c.address,'roles':sorted(roles.get(c.id,set()))} for c in s.scalars(select(Customer).where(Customer.tenant_id==u.tenant_id)).all()]
 @app.post('/customers',status_code=201)
 def add_customer(body:CustomerIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  if s.scalar(select(Customer).where(Customer.tenant_id==u.tenant_id,Customer.cpf==body.cpf)): raise HTTPException(409,'CPF já cadastrado')
  c=Customer(tenant_id=u.tenant_id,**body.model_dump(exclude={'classification'}));s.add(c);s.flush();set_person_role(s,c.id,body.classification);audit(s,u,'customer.created',c.id);s.commit();return {'id':c.id}
 @app.patch('/customers/{customer_id}')
 def update_customer(customer_id:str,body:CustomerIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  customer=scoped(s,Customer,customer_id,u)
  other=s.scalar(select(Customer).where(Customer.tenant_id==u.tenant_id,Customer.cpf==body.cpf,Customer.id!=customer_id))
  if other: raise HTTPException(409,'CPF já cadastrado para outra pessoa')
@@ -353,26 +389,26 @@ def devices(u:User=Depends(actor),s:Session=Depends(db)):
  return [{'id':d.id,'model':d.model,'imei':d.imei,'cost_cents':d.cost_cents,'status':d.status,'capacity':d.capacity,'color':d.color} for d in s.scalars(select(Device).where(Device.tenant_id==u.tenant_id)).all()]
 @app.post('/devices',status_code=201)
 def add_device(body:DeviceIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  if s.scalar(select(Device).where(Device.tenant_id==u.tenant_id,Device.imei==body.imei)): raise HTTPException(409,'IMEI já cadastrado')
  d=Device(tenant_id=u.tenant_id,**body.model_dump());s.add(d);s.flush();audit(s,u,'device.created',d.id);s.commit();return {'id':d.id}
 @app.post('/contracts',status_code=201)
 def add_contract(body:ContractIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  validate_parties(s,u,body.customer_id,body.guarantor_id)
  d=scoped(s,Device,body.device_id,u)
  if d.status!='available': raise HTTPException(409,'Aparelho indisponível')
  c=Contract(tenant_id=u.tenant_id,**body.model_dump());s.add(c);s.flush();audit(s,u,'contract.draft_created',c.id);s.commit();return {'id':c.id,'status':c.status}
 @app.patch('/contracts/{contract_id}/document-review')
 def review(contract_id:str,body:DocsIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  c=scoped(s,Contract,contract_id,u)
  if c.status!='draft': raise HTTPException(409,'Contrato não está em rascunho')
  # Estado informativo; a ativação exige arquivos aprovados individualmente.
  c.documents_approved=body.approved;audit(s,u,'contract.document_review_recorded',c.id);s.commit();return {'documents_approved':c.documents_approved}
 @app.post('/contracts/{contract_id}/activate')
 def activate(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  c=scoped(s,Contract,contract_id,u)
  if c.status!='draft': raise HTTPException(409,'Contrato não está em rascunho')
  if os.getenv('APP_ENV','development').lower()=='production':
@@ -415,7 +451,7 @@ class ContractEditIn(BaseModel):
 
 @app.patch('/contracts/{contract_id}')
 def edit_contract(contract_id:str,b:ContractEditIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  c=scoped(s,Contract,contract_id,u)
  if c.status not in ('draft','active'): raise HTTPException(409,'Contrato encerrado: edição bloqueada para preservar o encerramento')
  validate_parties(s,u,b.customer_id,b.guarantor_id)
@@ -451,7 +487,7 @@ def edit_contract(contract_id:str,b:ContractEditIn,u:User=Depends(actor),s:Sessi
 
 @app.post('/installments/{installment_id}/confirm')
 def confirm(installment_id:str,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Permissão insuficiente')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Permissão insuficiente')
  p=scoped(s,Installment,installment_id,u)
  if p.status=='paid': raise HTTPException(409,'Parcela já paga')
  contract=scoped(s,Contract,p.contract_id,u)
@@ -613,7 +649,7 @@ def installments(contract_id:Optional[str]=None,u:User=Depends(actor),s:Session=
 
 @app.post('/contracts/{contract_id}/events')
 def events(contract_id:str,b:EventIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  c=scoped(s,Contract,contract_id,u)
  if c.status!='draft': raise HTTPException(409,'Contrato não está em rascunho')
  if b.signed: c.signed_at=datetime.now(timezone.utc)
@@ -623,13 +659,13 @@ def events(contract_id:str,b:EventIn,u:User=Depends(actor),s:Session=Depends(db)
 
 @app.get('/contracts/{contract_id}/documents')
 def documents(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Acesso restrito')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Acesso restrito')
  scoped(s,Contract,contract_id,u)
  return [{'id':d.id,'kind':d.kind,'filename':d.filename,'status':d.status,'mime':d.mime} for d in s.scalars(select(Document).where(Document.tenant_id==u.tenant_id,Document.contract_id==contract_id)).all()]
 
 @app.post('/contracts/{contract_id}/documents',status_code=201)
 async def upload_document(contract_id:str,kind:str=Form(...),file:UploadFile=File(...),u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  c=scoped(s,Contract,contract_id,u)
  if c.status!='draft': raise HTTPException(409,'Upload somente em rascunhos')
  if kind not in REQUIRED_DOCUMENTS: raise HTTPException(422,'Categoria inválida')
@@ -645,7 +681,7 @@ async def upload_document(contract_id:str,kind:str=Form(...),file:UploadFile=Fil
 
 @app.patch('/documents/{document_id}/review')
 def document_review(document_id:str,b:StatusIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  d=scoped(s,Document,document_id,u)
  if b.status not in ('approved','rejected'): raise HTTPException(422,'Status inválido')
  contract=scoped(s,Contract,d.contract_id,u)
@@ -654,7 +690,7 @@ def document_review(document_id:str,b:StatusIn,u:User=Depends(actor),s:Session=D
 
 @app.get('/documents/{document_id}/download')
 def document_download(document_id:str,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Acesso restrito')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Acesso restrito')
  d=scoped(s,Document,document_id,u)
  return Response(content=read_private(d.path),media_type=d.mime,headers={'Content-Disposition':'attachment; filename="documento"','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
 
@@ -671,7 +707,7 @@ def put_settings(b:SettingsIn,u:User=Depends(actor),s:Session=Depends(db)):
  audit(s,u,'settings.updated',u.tenant_id);s.commit();return {'saved':True}
 @app.post('/settings/pix-qr')
 async def pix_qr(file:UploadFile=File(...),u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  if file.content_type not in ('image/png','image/jpeg','image/webp'): raise HTTPException(415,'Imagem inválida')
  raw=await file.read(2*1024*1024+1)
  if len(raw)>2*1024*1024: raise HTTPException(413,'Imagem grande demais')
@@ -683,7 +719,7 @@ async def pix_qr(file:UploadFile=File(...),u:User=Depends(actor),s:Session=Depen
 
 @app.post('/portal/access')
 def portal_access(b:PortalSetup,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  scoped(s,Customer,b.customer_id,u)
  cred=s.scalar(select(PortalCredential).where(PortalCredential.tenant_id==u.tenant_id,PortalCredential.customer_id==b.customer_id))
  if not cred: cred=PortalCredential(tenant_id=u.tenant_id,customer_id=b.customer_id);s.add(cred)
@@ -737,7 +773,7 @@ async def portal_proof(installment_id:str,file:UploadFile=File(...),c:Customer=D
 
 @app.get('/contracts/{contract_id}/pdf')
 def contract_pdf(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Acesso restrito')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Acesso restrito')
  from legal_pdf import generate
  c=scoped(s,Contract,contract_id,u)
  customer=scoped(s,Customer,c.customer_id,u)
@@ -761,7 +797,7 @@ class ReasonIn(BaseModel):
 
 @app.post('/installments/{installment_id}/reverse')
 def reverse_payment(installment_id:str,b:ReasonIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  p=scoped(s,Installment,installment_id,u)
  if p.status!='paid': raise HTTPException(409,'Parcela não está quitada')
  p.status='pending';p.paid_at=None;p.confirmed_by=None
@@ -770,7 +806,7 @@ def reverse_payment(installment_id:str,b:ReasonIn,u:User=Depends(actor),s:Sessio
 
 @app.post('/installments/{installment_id}/reject-proof')
 def reject_proof(installment_id:str,b:ReasonIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  p=scoped(s,Installment,installment_id,u)
  if p.status!='review': raise HTTPException(409,'Parcela não está aguardando análise')
  proof=scoped(s,Document,p.proof_id,u) if p.proof_id else None
@@ -780,7 +816,7 @@ def reject_proof(installment_id:str,b:ReasonIn,u:User=Depends(actor),s:Session=D
 
 @app.post('/installments/{installment_id}/approve-proof')
 def approve_proof(installment_id:str,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  p=scoped(s,Installment,installment_id,u)
  if p.status!='review' or not p.proof_id: raise HTTPException(409,'Parcela não possui comprovante aguardando análise')
  contract=scoped(s,Contract,p.contract_id,u)
@@ -917,7 +953,7 @@ def deployment_readiness(u:User=Depends(actor)):
 
 @app.put('/contracts/{contract_id}/legal-details')
 def update_legal_details(contract_id:str,b:LegalDetailsIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  contract=scoped(s,Contract,contract_id,u)
  if contract.status not in ('draft','active'): raise HTTPException(409,'Contrato encerrado')
  details=s.scalar(select(ContractLegalDetails).where(ContractLegalDetails.contract_id==contract_id,ContractLegalDetails.tenant_id==u.tenant_id))
@@ -931,7 +967,7 @@ def update_legal_details(contract_id:str,b:LegalDetailsIn,u:User=Depends(actor),
 
 @app.get('/contracts/{contract_id}/legal-details')
 def get_legal_details(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  contract=scoped(s,Contract,contract_id,u)
  details=s.scalar(select(ContractLegalDetails).where(ContractLegalDetails.contract_id==contract_id,ContractLegalDetails.tenant_id==u.tenant_id))
  saved=details is not None
@@ -948,7 +984,7 @@ def get_legal_details(contract_id:str,u:User=Depends(actor),s:Session=Depends(db
 
 @app.get('/contracts/{contract_id}/legal-readiness')
 def legal_readiness(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Acesso restrito')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Acesso restrito')
  template=pathlib.Path(__file__).parent/'contract_modelo_aprovado.pdf'
  if not template.is_file(): raise HTTPException(503,'Modelo PDF aprovado não instalado')
  issues={'unresolved_tokens':[],'legacy_placeholders':[]}
@@ -1042,7 +1078,7 @@ def add_inspection_to_review_text(raw,inspection):
 @app.get('/contracts/{contract_id}/review-copy.pdf')
 def contract_review_copy(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
  """Watermarked complete-text review PDF; NEVER a signed or final contract."""
- if u.role!='admin': raise HTTPException(403,'Acesso restrito')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Acesso restrito')
  from reportlab.platypus import SimpleDocTemplate,Paragraph,Spacer,PageBreak
  from reportlab.lib.styles import ParagraphStyle
  from reportlab.lib.pagesizes import A4
@@ -1082,7 +1118,7 @@ def contract_review_copy(contract_id:str,u:User=Depends(actor),s:Session=Depends
 
 @app.get('/contracts/{contract_id}/legal-draft.pdf')
 def legal_draft(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Acesso restrito')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Acesso restrito')
  from reportlab.platypus import SimpleDocTemplate,Paragraph,Spacer,PageBreak,KeepTogether
  from reportlab.lib.styles import ParagraphStyle
  from reportlab.lib.enums import TA_CENTER
@@ -1140,7 +1176,7 @@ class TradeInIn(BaseModel):
 
 @app.post('/contracts/{contract_id}/trade-in',status_code=201)
 def trade_in(contract_id:str,b:TradeInIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin':raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'):raise HTTPException(403,'Apenas administrador')
  c=scoped(s,Contract,contract_id,u)
  if c.status!='draft':raise HTTPException(409,'Troca somente em rascunho')
  if c.trade_in_cents<=0:raise HTTPException(409,'Contrato sem entrada em aparelho')
@@ -1160,7 +1196,7 @@ class CloseIn(BaseModel):
 
 @app.post('/contracts/{contract_id}/close')
 def close_contract(contract_id:str,b:CloseIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin':raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'):raise HTTPException(403,'Apenas administrador')
  c=scoped(s,Contract,contract_id,u)
  if c.status!='active':raise HTTPException(409,'Contrato não está ativo')
  device=scoped(s,Device,c.device_id,u)
@@ -1182,7 +1218,7 @@ def audit_log(u:User=Depends(actor),s:Session=Depends(db)):
 
 @app.put('/contracts/{contract_id}/inspection')
 def save_inspection(contract_id:str,b:InspectionIn,u:User=Depends(actor),s:Session=Depends(db)):
- if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+ if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  c=scoped(s,Contract,contract_id,u)
  if c.status!='draft': raise HTTPException(409,'Vistoria só pode ser alterada em rascunhos')
  if set(b.checks)!=set(INSPECTION_FIELDS):
@@ -1513,3 +1549,47 @@ def reset_operational(body:OperationalResetIn,u:User=Depends(actor),s:Session=De
   s.rollback()
   raise HTTPException(409,'Limpeza cancelada; nenhuma exclusão confirmada')
  return {'deleted':counts,'total':sum(counts.values())}
+
+class StaffIn(BaseModel):
+ name:str=Field(min_length=2,max_length=160)
+ email:str=Field(min_length=3,max_length=200)
+ password:str=Field(default='',max_length=512)
+ enabled:bool=True
+ permissions:list[str]=Field(default_factory=list,max_length=10)
+
+def staff_view(u,a):
+ return {'id':u.id,'email':u.email,'name':a.name,'enabled':a.enabled,'permissions':json.loads(a.permissions)}
+
+@app.get('/auth/me')
+def auth_me(u:User=Depends(actor),s:Session=Depends(db)):
+ a=s.get(StaffAccess,u.id) if u.role=='staff' else None
+ return {'role':u.role,'email':u.email,'permissions':json.loads(a.permissions) if a else sorted(MODULES)}
+
+def require_manager(u):
+ if u.role!='admin': raise HTTPException(403,'Apenas administrador')
+
+@app.get('/users')
+def list_staff(u:User=Depends(actor),s:Session=Depends(db)):
+ require_manager(u)
+ return [staff_view(x,a) for x,a in s.execute(select(User,StaffAccess).join(StaffAccess,StaffAccess.user_id==User.id).where(User.tenant_id==u.tenant_id,User.role=='staff'))]
+
+def save_staff(b,u,s,identifier=None):
+ require_manager(u)
+ email=b.email.strip().lower(); name=b.name.strip(); perms=set(b.permissions)
+ if len(name)<2 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or not perms<=MODULES: raise HTTPException(422,'Dados inválidos')
+ if (not identifier or b.password) and len(b.password)<12: raise HTTPException(422,'Senha deve ter pelo menos 12 caracteres')
+ other=s.scalar(select(User).where(User.email==email))
+ if other and other.id!=identifier: raise HTTPException(409,'E-mail já cadastrado')
+ if identifier:
+  x=s.get(User,identifier); a=s.get(StaffAccess,identifier)
+  if not x or x.tenant_id!=u.tenant_id or x.role!='staff' or not a: raise HTTPException(404,'Funcionário não encontrado')
+  x.email=email; a.revision+=1
+  if b.password: x.password_hash=pw_hash(b.password)
+ else:
+  x=User(tenant_id=u.tenant_id,email=email,password_hash=pw_hash(b.password),role='staff');s.add(x);s.flush();a=StaffAccess(user_id=x.id,name=name);s.add(a)
+ a.name=name;a.enabled=b.enabled;a.permissions=json.dumps(sorted(perms));audit(s,u,'staff.updated' if identifier else 'staff.created',x.id);s.commit();return staff_view(x,a)
+
+@app.post('/users',status_code=201)
+def create_staff(b:StaffIn,u:User=Depends(actor),s:Session=Depends(db)): return save_staff(b,u,s)
+@app.put('/users/{identifier}')
+def update_staff(identifier:str,b:StaffIn,u:User=Depends(actor),s:Session=Depends(db)): return save_staff(b,u,s,identifier)
