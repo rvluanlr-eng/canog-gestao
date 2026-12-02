@@ -245,11 +245,32 @@ def production_configuration_errors():
  if not origins or '*' in origins or any(not x.startswith('https://') for x in origins): errors.append('CORS deve listar apenas origens HTTPS')
  return errors
 
+def provision_store_owner():
+ email=os.getenv('CANOG_OWNER_EMAIL','').strip().lower()
+ password=os.getenv('CANOG_OWNER_PASSWORD','')
+ if not email or not password: return
+ technical_email=os.getenv('ADMIN_EMAIL','').strip().lower()
+ if not technical_email or email==technical_email or email==os.getenv('CANOG_RESET_ADMIN_EMAIL','').strip().lower():
+  raise RuntimeError('E-mail do proprietário deve ser diferente do administrador técnico')
+ if len(password)<12 or len(password)>512 or '@' not in email or len(email)>200:
+  raise RuntimeError('Credenciais do proprietário inválidas')
+ with SessionLocal() as s:
+  technical=s.scalar(select(User).where(User.email==technical_email,User.role=='admin'))
+  if not technical: raise RuntimeError('Administrador técnico não encontrado')
+  existing=s.scalar(select(User).where(User.email==email))
+  if existing:
+   if existing.tenant_id!=technical.tenant_id or existing.role!='admin':
+    raise RuntimeError('Conta do proprietário conflita com usuário existente')
+   return
+  s.add(User(tenant_id=technical.tenant_id,email=email,password_hash=pw_hash(password),role='admin'))
+  s.commit()
+
 @app.on_event('startup')
 def validate_production_startup():
  errors=production_configuration_errors()
  if errors: raise RuntimeError('Configuração insegura de produção: '+ '; '.join(errors))
  PersonRole.__table__.create(engine,checkfirst=True)
+ provision_store_owner()
 
 @app.get('/health')
 def health(): return {'status':'ok','version':'0.18.0'}
