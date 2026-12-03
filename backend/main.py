@@ -6,7 +6,11 @@ from typing import Optional
 import jwt
 from fastapi import Request, FastAPI, Depends, HTTPException, Header, UploadFile, File, Form, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, BeforeValidator
+from typing import Annotated
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+import logging
 from sqlalchemy import create_engine, String, Integer, ForeignKey, DateTime, Numeric, Boolean, select, UniqueConstraint, Text, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker, Session
 
@@ -231,7 +235,26 @@ class PortalCredential(Base):
  __table_args__=(UniqueConstraint('tenant_id','customer_id'),)
 class Login(BaseModel): email:str; password:str
 class CustomerIn(BaseModel): name:str=Field(min_length=2); cpf:str=Field(pattern=r'^\d{11}$'); phone:str=''; email:str=''; address:str=''; classification:Optional[str]=Field(default=None,pattern=r'^(client|guarantor|both)$')
-class DeviceIn(BaseModel): model:str=Field(min_length=2); imei:str=Field(pattern=r'^\d{15}$'); cost_cents:int=Field(ge=0); color:str=''; capacity:str=''
+def normalize_imei(value):
+ return re.sub(r'\s+', '', value) if isinstance(value,str) else value
+
+IMEI = Annotated[str, Field(pattern=r'^[0-9]{15}$'), BeforeValidator(normalize_imei)]
+
+@app.exception_handler(RequestValidationError)
+async def friendly_validation(request:Request, exc:RequestValidationError):
+ messages=[]
+ for error in exc.errors():
+  field=str(error.get('loc', [''])[-1]); kind=error.get('type','')
+  logging.getLogger('canog.validation').warning('Validação: %s %s %s',request.method,field,kind)
+  label={'imei':'IMEI','cpf':'CPF','email':'e-mail','name':'nome','model':'modelo','password':'senha','cost_cents':'custo','first_due':'primeiro vencimento','file':'arquivo'}.get(field)
+  if field=='imei': msg='Informe um IMEI com 15 números.'
+  elif field=='cpf': msg='Confira o CPF informado.'
+  elif kind=='missing': msg=f'Preencha o campo {label}.' if label else 'Preencha os campos obrigatórios.'
+  else: msg=f'Confira o campo {label}.' if label else 'Confira os dados informados e tente novamente.'
+  if msg not in messages: messages.append(msg)
+ return JSONResponse(status_code=422,content={'detail':' '.join(messages)})
+
+class DeviceIn(BaseModel): model:str=Field(min_length=2); imei:IMEI; cost_cents:int=Field(ge=0); color:str=''; capacity:str=''
 class ContractIn(BaseModel): customer_id:str; guarantor_id:Optional[str]=None; device_id:str; installments_count:int=Field(ge=1,le=60); installment_cents:int=Field(ge=1); entry_cents:int=Field(default=0,ge=0); trade_in_cents:int=Field(default=0,ge=0); residual_cents:int=Field(default=0,ge=0); first_due:Optional[datetime]=None
 class DocsIn(BaseModel): approved:bool
 
@@ -1169,7 +1192,7 @@ class TradeIn(Base):
 
 class TradeInIn(BaseModel):
  model:str=Field(min_length=2,max_length=120)
- imei:str=Field(pattern=r'^\d{15}$')
+ imei:IMEI
  cost_cents:int=Field(ge=0)
  color:str=''
  capacity:str=''
