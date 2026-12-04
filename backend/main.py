@@ -41,9 +41,10 @@ class StaffAccess(Base):
  permissions:Mapped[str]=mapped_column(Text,default='[]')
  revision:Mapped[int]=mapped_column(Integer,default=0)
 
-MODULES={'simulator','customers','inventory','contracts','operations','finance','collections','documents','dashboard','reports'}
+MODULES={'pdv','simulator','customers','inventory','contracts','operations','finance','collections','documents','dashboard','reports'}
 def staff_route(path,method,p):
  if path=='/auth/me': return True
+ if path.startswith('/pdv/'): return 'pdv' in p
  if path=='/simulate': return 'simulator' in p
  if path=='/customers': return bool(p & ({'customers','contracts','finance','collections','documents','operations'} if method=='GET' else {'customers'}))
  if path.startswith('/customers/'): return 'customers' in p
@@ -1578,7 +1579,7 @@ class StaffIn(BaseModel):
  email:str=Field(min_length=3,max_length=200)
  password:str=Field(default='',max_length=512)
  enabled:bool=True
- permissions:list[str]=Field(default_factory=list,max_length=10)
+ permissions:list[str]=Field(default_factory=list,max_length=11)
 
 def staff_view(u,a):
  return {'id':u.id,'email':u.email,'name':a.name,'enabled':a.enabled,'permissions':json.loads(a.permissions)}
