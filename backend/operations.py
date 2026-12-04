@@ -94,3 +94,41 @@ def install(app, Base, engine, db, actor, User, audit):
   x.status=new; x.reason=b.reason
   if new=='paid': x.payment=b.payment; x.paid_at=now()
   audit(s,u,'retail_'+new,id); s.commit(); return dump(x)
+
+ class Checkout(BaseModel):
+  sale_id:uuid.UUID
+  items:list[Line]=Field(min_length=1,max_length=100)
+  expected_total:int=Field(ge=0)
+  payment:str
+  customer:str=Field(default='',max_length=160)
+ @app.get('/pdv/products')
+ def pdv_products(u:User=Depends(actor),s=Depends(db)):
+  return [{k:getattr(p,k) for k in ('id','name','sku','price','stock')} for p in rows(s,Product,u)]
+ @app.post('/pdv/checkout')
+ def pdv_checkout(b:Checkout,u:User=Depends(actor),s=Depends(db)):
+  from sqlalchemy.exc import IntegrityError
+  identifier=str(b.sale_id)
+  def receipt(x):
+   if x.tenant_id!=u.tenant_id or x.kind!='sale' or x.status!='paid': raise HTTPException(409,'Venda indisponível para confirmação')
+   return {'id':x.id,'total':x.total,'payment':x.payment,'paid_at':x.paid_at,'customer':x.customer,'items':[{k:l[k] for k in ('name','quantity','price')} for l in json.loads(x.items)]}
+  existing=s.get(Order,identifier)
+  if existing: return receipt(existing)
+  if b.payment not in ('PIX','Dinheiro','Cartão'): raise HTTPException(422,'Selecione a forma de pagamento')
+  counts={}
+  for l in b.items: counts[l.product_id]=counts.get(l.product_id,0)+l.quantity
+  products=[(get(s,Product,u,k,True),n) for k,n in sorted(counts.items())]
+  existing=s.get(Order,identifier)
+  if existing: return receipt(existing)
+  total=sum(p.price*n for p,n in products)
+  if total!=b.expected_total: raise HTTPException(409,'Preço alterado. Confira os produtos antes de iniciar outra venda.')
+  lines=[dict(product_id=p.id,name=p.name,quantity=n,price=p.price,cost=p.cost) for p,n in products]
+  x=Order(id=identifier,tenant_id=u.tenant_id,kind='sale',status='paid',customer=b.customer,items=json.dumps(lines,ensure_ascii=False),labor=0,discount=0,total=total,cost=sum(p.cost*n for p,n in products),payment=b.payment,created=now(),paid_at=now())
+  try:
+   s.add(x);s.flush()
+   for p,n in products: move(s,u,p,-n,'paid',identifier)
+   audit(s,u,'pdv_sale_paid',identifier);s.commit()
+  except IntegrityError:
+   s.rollback();existing=s.get(Order,identifier)
+   if existing:return receipt(existing)
+   raise
+  return receipt(x)
