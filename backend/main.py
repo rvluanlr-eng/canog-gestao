@@ -11,7 +11,7 @@ from typing import Annotated
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import logging
-from sqlalchemy import create_engine, String, Integer, ForeignKey, DateTime, Numeric, Boolean, select, UniqueConstraint, Text, func
+from sqlalchemy import create_engine, String, Integer, ForeignKey, DateTime, Numeric, Boolean, select, UniqueConstraint, Text, func, text, inspect
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker, Session
 
 DATABASE_URL=os.getenv('DATABASE_URL','sqlite:///./canog_dev.db')
@@ -48,6 +48,7 @@ def staff_route(path,method,p):
  if path=='/simulate': return 'simulator' in p
  if path=='/customers': return bool(p & ({'customers','contracts','finance','collections','documents','operations'} if method=='GET' else {'customers'}))
  if path.startswith('/customers/'): return 'customers' in p
+ if path.startswith('/devices/') and method=='PATCH': return 'inventory' in p
  if path=='/devices': return bool(p & ({'inventory','contracts'} if method=='GET' else {'inventory'}))
  if path=='/contracts' and method=='GET': return bool(p & {'contracts','finance','collections','documents','dashboard'})
  if path.startswith('/contracts/') and path.endswith('/documents'): return 'documents' in p
@@ -85,6 +86,8 @@ class Device(Base):
  cost_cents:Mapped[int]=mapped_column(Integer)
  color:Mapped[str]=mapped_column(String(60),default='')
  capacity:Mapped[str]=mapped_column(String(60),default='')
+ serial_number:Mapped[Optional[str]]=mapped_column(String(120),nullable=True)
+ battery_health:Mapped[Optional[int]]=mapped_column(Integer,nullable=True)
  status:Mapped[str]=mapped_column(String(25),default='available')
  __table_args__=(UniqueConstraint('tenant_id','imei'),)
 class Contract(Base):
@@ -247,7 +250,7 @@ async def friendly_validation(request:Request, exc:RequestValidationError):
  for error in exc.errors():
   field=str(error.get('loc', [''])[-1]); kind=error.get('type','')
   logging.getLogger('canog.validation').warning('Validação: %s %s %s',request.method,field,kind)
-  label={'imei':'IMEI','cpf':'CPF','email':'e-mail','name':'nome','model':'modelo','password':'senha','cost_cents':'custo','first_due':'primeiro vencimento','file':'arquivo'}.get(field)
+  label={'imei':'IMEI','cpf':'CPF','email':'e-mail','name':'nome','model':'modelo','password':'senha','cost_cents':'custo','first_due':'primeiro vencimento','file':'arquivo','serial_number':'número de série','battery_health':'saúde da bateria (0 a 100)'}.get(field)
   if field=='imei': msg='Informe um IMEI com 15 números.'
   elif field=='cpf': msg='Confira o CPF informado.'
   elif kind=='missing': msg=f'Preencha o campo {label}.' if label else 'Preencha os campos obrigatórios.'
@@ -255,7 +258,11 @@ async def friendly_validation(request:Request, exc:RequestValidationError):
   if msg not in messages: messages.append(msg)
  return JSONResponse(status_code=422,content={'detail':' '.join(messages)})
 
-class DeviceIn(BaseModel): model:str=Field(min_length=2); imei:IMEI; cost_cents:int=Field(ge=0); color:str=''; capacity:str=''
+class DeviceMetadata(BaseModel):
+ serial_number:Optional[str]=Field(default=None,max_length=120)
+ battery_health:Optional[int]=Field(default=None,ge=0,le=100,strict=True)
+
+class DeviceIn(DeviceMetadata): model:str=Field(min_length=2); imei:IMEI; cost_cents:int=Field(ge=0); color:str=''; capacity:str=''
 class ContractIn(BaseModel): customer_id:str; guarantor_id:Optional[str]=None; device_id:str; installments_count:int=Field(ge=1,le=60); installment_cents:int=Field(ge=1); entry_cents:int=Field(default=0,ge=0); trade_in_cents:int=Field(default=0,ge=0); residual_cents:int=Field(default=0,ge=0); first_due:Optional[datetime]=None
 class DocsIn(BaseModel): approved:bool
 
@@ -326,6 +333,14 @@ def provision_store_owner():
 def validate_production_startup():
  errors=production_configuration_errors()
  if errors: raise RuntimeError('Configuração insegura de produção: '+ '; '.join(errors))
+ with engine.begin() as conn:
+  if engine.dialect.name=='postgresql':
+   conn.execute(text('ALTER TABLE devices ADD COLUMN IF NOT EXISTS serial_number VARCHAR(120)'))
+   conn.execute(text('ALTER TABLE devices ADD COLUMN IF NOT EXISTS battery_health INTEGER'))
+  else:
+   columns={c['name'] for c in inspect(conn).get_columns('devices')}
+   if 'serial_number' not in columns: conn.execute(text('ALTER TABLE devices ADD COLUMN serial_number VARCHAR(120)'))
+   if 'battery_health' not in columns: conn.execute(text('ALTER TABLE devices ADD COLUMN battery_health INTEGER'))
  PersonRole.__table__.create(engine,checkfirst=True)
  StaffAccess.__table__.create(engine,checkfirst=True)
  provision_store_owner()
@@ -410,12 +425,17 @@ def update_customer(customer_id:str,body:CustomerIn,u:User=Depends(actor),s:Sess
 
 @app.get('/devices')
 def devices(u:User=Depends(actor),s:Session=Depends(db)):
- return [{'id':d.id,'model':d.model,'imei':d.imei,'cost_cents':d.cost_cents,'status':d.status,'capacity':d.capacity,'color':d.color} for d in s.scalars(select(Device).where(Device.tenant_id==u.tenant_id)).all()]
+ return [{'id':d.id,'model':d.model,'imei':d.imei,'cost_cents':d.cost_cents,'status':d.status,'capacity':d.capacity,'color':d.color,'serial_number':d.serial_number,'battery_health':d.battery_health} for d in s.scalars(select(Device).where(Device.tenant_id==u.tenant_id)).all()]
 @app.post('/devices',status_code=201)
 def add_device(body:DeviceIn,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  if s.scalar(select(Device).where(Device.tenant_id==u.tenant_id,Device.imei==body.imei)): raise HTTPException(409,'IMEI já cadastrado')
  d=Device(tenant_id=u.tenant_id,**body.model_dump());s.add(d);s.flush();audit(s,u,'device.created',d.id);s.commit();return {'id':d.id}
+@app.patch('/devices/{device_id}')
+def update_device_metadata(device_id:str,body:DeviceMetadata,u:User=Depends(actor),s:Session=Depends(db)):
+ d=scoped(s,Device,device_id,u)
+ for key,value in body.model_dump(exclude_unset=True).items(): setattr(d,key,(value.strip() or None) if key=='serial_number' and value is not None else value)
+ audit(s,u,'device.metadata_updated',d.id);s.commit();return {'saved':True,'id':d.id}
 @app.post('/contracts',status_code=201)
 def add_contract(body:ContractIn,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
