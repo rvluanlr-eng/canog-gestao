@@ -29,6 +29,14 @@ def install(app, Base, engine, db, actor, User, audit):
  class CashMovement(Base):
   __tablename__='pdv_cash_movements'
   id=Column(String(36),primary_key=True); tenant_id=Column(String(36),nullable=False,index=True); session_id=Column(String(36),ForeignKey('pdv_cash_sessions.id'),nullable=False,index=True); kind=Column(String(20),nullable=False); amount=Column(Integer,nullable=False); payment=Column(String(40)); reason=Column(String(250)); created=Column(String(40),nullable=False); order_id=Column(String(36),unique=True)
+ class PaymentSplit(Base):
+  __tablename__='pdv_payment_splits'
+  order_id=Column(String(36),ForeignKey('retail_orders.id'),primary_key=True); tenant_id=Column(String(36),nullable=False,index=True); pix=Column(Integer,nullable=False); cash=Column(Integer,nullable=False); card=Column(Integer,nullable=False); received=Column(Integer,nullable=False)
+ class PaymentIn(BaseModel):
+  pix:int=Field(default=0,ge=0,le=100000000)
+  cash:int=Field(default=0,ge=0,le=100000000)
+  card:int=Field(default=0,ge=0,le=100000000)
+  received:int=Field(default=0,ge=0,le=100000000)
  class CashOpen(BaseModel):
   initial:int=Field(ge=0,le=100000000)
  class CashMove(BaseModel):
@@ -61,7 +69,7 @@ def install(app, Base, engine, db, actor, User, audit):
   if not n or p.stock+n<0: raise HTTPException(422,'Movimentação inválida ou estoque insuficiente: '+p.name)
   p.stock+=n; s.add(Entry(tenant_id=u.tenant_id,product_id=p.id,quantity=n,reason=reason,reference=ref,created=now()))
  @app.on_event('startup')
- def tables(): Base.metadata.create_all(engine,tables=[Product.__table__,Entry.__table__,Order.__table__,CashSession.__table__,CashMovement.__table__])
+ def tables(): Base.metadata.create_all(engine,tables=[Product.__table__,Entry.__table__,Order.__table__,CashSession.__table__,CashMovement.__table__,PaymentSplit.__table__])
  def cash_lock(s,u):
   # Serialize all cash actions for this operator on PostgreSQL.
   s.scalar(select(User).where(User.id==u.id).with_for_update())
@@ -70,6 +78,11 @@ def install(app, Base, engine, db, actor, User, audit):
  def cash_summary(s,c):
   ms=s.scalars(select(CashMovement).where(CashMovement.session_id==c.id,CashMovement.tenant_id==c.tenant_id).order_by(CashMovement.created)).all()
   totals={k:sum(m.amount for m in ms if m.kind=='sale' and m.payment==k) for k in ('PIX','Dinheiro','Cartão')}
+  for m in ms:
+   if m.kind=='sale' and m.payment=='Misto':
+    split=s.get(PaymentSplit,m.order_id)
+    if not split or split.tenant_id!=c.tenant_id: raise HTTPException(409,'Pagamento misto sem detalhamento')
+    for k,v in [('PIX',split.pix),('Dinheiro',split.cash),('Cartão',split.card)]: totals[k]+=v
   expected=c.initial+totals['Dinheiro']+sum(m.amount if m.kind=='supply' else -m.amount if m.kind in ('withdrawal','refund') and m.payment=='Dinheiro' else 0 for m in ms)
   return {**dump(c),'expected':c.expected if c.closed else expected,'totals':totals,'movements':[dump(m) for m in ms]}
  @app.get('/pdv/cash')
@@ -159,6 +172,7 @@ def install(app, Base, engine, db, actor, User, audit):
   expected_total:int=Field(ge=0)
   discount:int=Field(default=0,ge=0)
   payment:str
+  payments:PaymentIn|None=None
   customer:str=Field(default='',max_length=160)
  @app.get('/pdv/products')
  def pdv_products(u:User=Depends(actor),s=Depends(db)):
@@ -169,13 +183,16 @@ def install(app, Base, engine, db, actor, User, audit):
   identifier=str(b.sale_id)
   def receipt(x):
    if x.tenant_id!=u.tenant_id or x.kind!='sale' or x.status!='paid': raise HTTPException(409,'Venda indisponível para confirmação')
-   return {'id':x.id,'total':x.total,'discount':x.discount or 0,'subtotal':x.total+(x.discount or 0),'payment':x.payment,'paid_at':x.paid_at,'customer':x.customer,'items':[{k:l[k] for k in ('name','quantity','price')} for l in json.loads(x.items)]}
+   movement=s.scalar(select(CashMovement).where(CashMovement.order_id==x.id,CashMovement.tenant_id==u.tenant_id))
+   if not movement or get(s,CashSession,u,movement.session_id).operator_id!=u.id: raise HTTPException(409,'Venda de outro operador')
+   split=s.get(PaymentSplit,x.id)
+   return {'payments':{k:getattr(split,k) for k in ('pix','cash','card','received')} if split else None,'change':split.received-split.cash if split else 0,'id':x.id,'total':x.total,'discount':x.discount or 0,'subtotal':x.total+(x.discount or 0),'payment':x.payment,'paid_at':x.paid_at,'customer':x.customer,'items':[{k:l[k] for k in ('name','quantity','price')} for l in json.loads(x.items)]}
   cash_lock(s,u)
   existing=s.get(Order,identifier)
   if existing: return receipt(existing)
   c=active_cash(s,u)
   if not c: raise HTTPException(409,'Abra o caixa antes de vender')
-  if b.payment not in ('PIX','Dinheiro','Cartão'): raise HTTPException(422,'Selecione a forma de pagamento')
+  if b.payment not in ('PIX','Dinheiro','Cartão','Misto'): raise HTTPException(422,'Selecione a forma de pagamento')
   counts={}
   for l in b.items: counts[l.product_id]=counts.get(l.product_id,0)+l.quantity
   products=[(get(s,Product,u,k,True),n) for k,n in sorted(counts.items())]
@@ -185,12 +202,21 @@ def install(app, Base, engine, db, actor, User, audit):
   if b.discount>subtotal: raise HTTPException(422,'Desconto superior ao subtotal')
   total=subtotal-b.discount
   if total!=b.expected_total: raise HTTPException(409,'Preço alterado. Confira os produtos antes de iniciar outra venda.')
+  pay=b.payments
+  if pay is None:
+   if b.payment=='Misto': raise HTTPException(422,'Informe os pagamentos')
+   pay=PaymentIn(pix=total if b.payment=='PIX' else 0,cash=total if b.payment=='Dinheiro' else 0,card=total if b.payment=='Cartão' else 0,received=total if b.payment=='Dinheiro' else 0)
+  if pay.pix+pay.cash+pay.card!=total or pay.received<pay.cash or (not pay.cash and pay.received): raise HTTPException(422,'Confira os valores recebidos e o troco')
+  methods=[k for k,v in [('PIX',pay.pix),('Dinheiro',pay.cash),('Cartão',pay.card)] if v]
+  method='Misto' if len(methods)>1 else methods[0] if methods else 'PIX'
+  if method!=b.payment and total: raise HTTPException(422,'Forma de pagamento incompatível')
   lines=[dict(product_id=p.id,name=p.name,quantity=n,price=p.price,cost=p.cost) for p,n in products]
-  x=Order(id=identifier,tenant_id=u.tenant_id,kind='sale',status='paid',customer=b.customer,items=json.dumps(lines,ensure_ascii=False),labor=0,discount=b.discount,total=total,cost=sum(p.cost*n for p,n in products),payment=b.payment,created=now(),paid_at=now())
+  x=Order(id=identifier,tenant_id=u.tenant_id,kind='sale',status='paid',customer=b.customer,items=json.dumps(lines,ensure_ascii=False),labor=0,discount=b.discount,total=total,cost=sum(p.cost*n for p,n in products),payment=method,created=now(),paid_at=now())
   try:
    s.add(x);s.flush()
    for p,n in products: move(s,u,p,-n,'paid',identifier)
-   s.add(CashMovement(id=uid(),tenant_id=u.tenant_id,session_id=c.id,kind='sale',amount=total,payment=b.payment,created=now(),order_id=identifier))
+   s.add(PaymentSplit(order_id=identifier,tenant_id=u.tenant_id,**pay.model_dump()))
+   s.add(CashMovement(id=uid(),tenant_id=u.tenant_id,session_id=c.id,kind='sale',amount=total,payment=method,created=now(),order_id=identifier))
    audit(s,u,'pdv_sale_paid',identifier);s.commit()
   except IntegrityError:
    s.rollback();existing=s.get(Order,identifier)
