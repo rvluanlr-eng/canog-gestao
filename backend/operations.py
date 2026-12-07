@@ -23,6 +23,22 @@ def install(app, Base, engine, db, actor, User, audit):
   __tablename__='retail_orders'
   id=Column(String(36),primary_key=True,default=uid); tenant_id=Column(String(36),index=True,nullable=False)
   kind=Column(String(20)); status=Column(String(40)); customer=Column(String(160)); phone=Column(String(40)); device=Column(String(160)); details=Column(Text); diagnosis=Column(Text); technician=Column(String(160)); deadline=Column(String(40)); warranty=Column(String(160)); items=Column(Text); labor=Column(Integer); discount=Column(Integer); total=Column(Integer); cost=Column(Integer); payment=Column(String(40)); created=Column(String(40)); paid_at=Column(String(40)); reason=Column(Text)
+ class CashSession(Base):
+  __tablename__='pdv_cash_sessions'
+  id=Column(String(36),primary_key=True,default=uid); tenant_id=Column(String(36),nullable=False,index=True); operator_id=Column(String(36),nullable=False,index=True); opened=Column(String(40),nullable=False); closed=Column(String(40)); initial=Column(Integer,nullable=False); counted=Column(Integer); expected=Column(Integer); active_key=Column(String(36),unique=True)
+ class CashMovement(Base):
+  __tablename__='pdv_cash_movements'
+  id=Column(String(36),primary_key=True); tenant_id=Column(String(36),nullable=False,index=True); session_id=Column(String(36),ForeignKey('pdv_cash_sessions.id'),nullable=False,index=True); kind=Column(String(20),nullable=False); amount=Column(Integer,nullable=False); payment=Column(String(40)); reason=Column(String(250)); created=Column(String(40),nullable=False); order_id=Column(String(36),unique=True)
+ class CashOpen(BaseModel):
+  initial:int=Field(ge=0,le=100000000)
+ class CashMove(BaseModel):
+  id:uuid.UUID
+  kind:str
+  amount:int=Field(gt=0,le=100000000)
+  reason:str=Field(min_length=1,max_length=250)
+ class CashClose(BaseModel):
+  session_id:str
+  counted:int=Field(ge=0,le=100000000)
  class ProductIn(BaseModel):
   name:str=Field(min_length=1,max_length=160); sku:str=Field(min_length=1,max_length=80); category:str=''; supplier:str=''; brand:str=''; compatibility:str=''; location:str=''; cost:int=Field(ge=0,le=100000000); price:int=Field(ge=0,le=100000000); minimum:int=Field(ge=0,le=100000)
  class StockIn(BaseModel):
@@ -45,7 +61,48 @@ def install(app, Base, engine, db, actor, User, audit):
   if not n or p.stock+n<0: raise HTTPException(422,'Movimentação inválida ou estoque insuficiente: '+p.name)
   p.stock+=n; s.add(Entry(tenant_id=u.tenant_id,product_id=p.id,quantity=n,reason=reason,reference=ref,created=now()))
  @app.on_event('startup')
- def tables(): Base.metadata.create_all(engine,tables=[Product.__table__,Entry.__table__,Order.__table__])
+ def tables(): Base.metadata.create_all(engine,tables=[Product.__table__,Entry.__table__,Order.__table__,CashSession.__table__,CashMovement.__table__])
+ def cash_lock(s,u):
+  # Serialize all cash actions for this operator on PostgreSQL.
+  s.scalar(select(User).where(User.id==u.id).with_for_update())
+ def active_cash(s,u):
+  return s.scalar(select(CashSession).where(CashSession.tenant_id==u.tenant_id,CashSession.active_key==u.id).with_for_update())
+ def cash_summary(s,c):
+  ms=s.scalars(select(CashMovement).where(CashMovement.session_id==c.id,CashMovement.tenant_id==c.tenant_id).order_by(CashMovement.created)).all()
+  totals={k:sum(m.amount for m in ms if m.kind=='sale' and m.payment==k) for k in ('PIX','Dinheiro','Cartão')}
+  expected=c.initial+totals['Dinheiro']+sum(m.amount if m.kind=='supply' else -m.amount if m.kind in ('withdrawal','refund') and m.payment=='Dinheiro' else 0 for m in ms)
+  return {**dump(c),'expected':c.expected if c.closed else expected,'totals':totals,'movements':[dump(m) for m in ms]}
+ @app.get('/pdv/cash')
+ def cash_status(u:User=Depends(actor),s=Depends(db)):
+  cash_lock(s,u); c=active_cash(s,u)
+  history=s.scalars(select(CashSession).where(CashSession.tenant_id==u.tenant_id,CashSession.operator_id==u.id,CashSession.closed.is_not(None)).order_by(CashSession.closed.desc()).limit(30)).all()
+  return {'active':cash_summary(s,c) if c else None,'history':[dump(h) for h in history]}
+ @app.post('/pdv/cash/open')
+ def cash_open(b:CashOpen,u:User=Depends(actor),s=Depends(db)):
+  cash_lock(s,u)
+  if active_cash(s,u): raise HTTPException(409,'Já existe um caixa aberto')
+  c=CashSession(tenant_id=u.tenant_id,operator_id=u.id,active_key=u.id,opened=now(),initial=b.initial);s.add(c);s.flush();audit(s,u,'pdv_cash_open',c.id);s.commit();return cash_summary(s,c)
+ @app.post('/pdv/cash/movement')
+ def cash_move(b:CashMove,u:User=Depends(actor),s=Depends(db)):
+  cash_lock(s,u);c=active_cash(s,u)
+  if not c: raise HTTPException(409,'Abra o caixa primeiro')
+  old=s.get(CashMovement,str(b.id))
+  if old:
+   if old.session_id!=c.id or old.kind!=b.kind or old.amount!=b.amount or old.reason!=b.reason.strip(): raise HTTPException(409,'Movimentação já utilizada')
+   return cash_summary(s,c)
+  if b.kind not in ('supply','withdrawal') or not b.reason.strip(): raise HTTPException(422,'Informe tipo e motivo válidos')
+  if b.kind=='withdrawal' and b.amount>cash_summary(s,c)['expected']: raise HTTPException(422,'Saldo em dinheiro insuficiente')
+  s.add(CashMovement(id=str(b.id),tenant_id=u.tenant_id,session_id=c.id,kind=b.kind,amount=b.amount,payment='Dinheiro',reason=b.reason.strip(),created=now()));audit(s,u,'pdv_cash_'+b.kind,c.id);s.commit();return cash_summary(s,c)
+ @app.post('/pdv/cash/close')
+ def cash_close(b:CashClose,u:User=Depends(actor),s=Depends(db)):
+  cash_lock(s,u);c=active_cash(s,u)
+  if not c or c.id!=b.session_id: raise HTTPException(409,'Caixa não está aberto')
+  c.expected=cash_summary(s,c)['expected'];c.counted=b.counted;c.closed=now();c.active_key=None;audit(s,u,'pdv_cash_close',c.id);s.commit();return cash_summary(s,c)
+ @app.get('/pdv/cash/history/{id}')
+ def cash_history(id:str,u:User=Depends(actor),s=Depends(db)):
+  c=get(s,CashSession,u,id)
+  if c.operator_id!=u.id and u.role!='admin': raise HTTPException(403,'Caixa de outro operador')
+  return cash_summary(s,c)
  @app.get('/operations')
  def listing(u:User=Depends(actor),s=Depends(db)):
   return {'products':[dump(x) for x in rows(s,Product,u)],'orders':[dump(x) for x in rows(s,Order,u)],'movements':[dump(x) for x in rows(s,Entry,u)]}
@@ -86,6 +143,7 @@ def install(app, Base, engine, db, actor, User, audit):
   x=get(s,Order,u,id,True); old=x.status; new=b.status
   transitions={'draft':['paid','cancelled'],'received':['diagnosis','cancelled'],'diagnosis':['approval','cancelled'],'approval':['waiting_parts','repairing','cancelled'],'waiting_parts':['repairing','cancelled'],'repairing':['testing'],'testing':['ready','repairing'],'ready':['paid'],'paid':['refunded'] if x.kind=='sale' else []}
   if new not in transitions.get(old,[]): raise HTTPException(409,'Transição não permitida')
+  if new=='refunded' and s.scalar(select(CashMovement).where(CashMovement.tenant_id==u.tenant_id,CashMovement.order_id==id)): raise HTTPException(409,'Estorno de venda vinculada ao caixa ainda não disponível')
   if new in ('cancelled','refunded') and not b.reason.strip(): raise HTTPException(422,'Informe o motivo')
   if new=='paid' and b.payment not in ('PIX','Dinheiro','Cartão'): raise HTTPException(422,'Informe a forma de pagamento')
   if (new=='repairing' and old in ('approval','waiting_parts')) or (new=='paid' and x.kind=='sale') or new=='refunded':
@@ -112,8 +170,11 @@ def install(app, Base, engine, db, actor, User, audit):
   def receipt(x):
    if x.tenant_id!=u.tenant_id or x.kind!='sale' or x.status!='paid': raise HTTPException(409,'Venda indisponível para confirmação')
    return {'id':x.id,'total':x.total,'discount':x.discount or 0,'subtotal':x.total+(x.discount or 0),'payment':x.payment,'paid_at':x.paid_at,'customer':x.customer,'items':[{k:l[k] for k in ('name','quantity','price')} for l in json.loads(x.items)]}
+  cash_lock(s,u)
   existing=s.get(Order,identifier)
   if existing: return receipt(existing)
+  c=active_cash(s,u)
+  if not c: raise HTTPException(409,'Abra o caixa antes de vender')
   if b.payment not in ('PIX','Dinheiro','Cartão'): raise HTTPException(422,'Selecione a forma de pagamento')
   counts={}
   for l in b.items: counts[l.product_id]=counts.get(l.product_id,0)+l.quantity
@@ -129,6 +190,7 @@ def install(app, Base, engine, db, actor, User, audit):
   try:
    s.add(x);s.flush()
    for p,n in products: move(s,u,p,-n,'paid',identifier)
+   s.add(CashMovement(id=uid(),tenant_id=u.tenant_id,session_id=c.id,kind='sale',amount=total,payment=b.payment,created=now(),order_id=identifier))
    audit(s,u,'pdv_sale_paid',identifier);s.commit()
   except IntegrityError:
    s.rollback();existing=s.get(Order,identifier)
