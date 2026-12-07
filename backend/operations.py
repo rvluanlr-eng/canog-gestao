@@ -83,7 +83,9 @@ def install(app, Base, engine, db, actor, User, audit):
     split=s.get(PaymentSplit,m.order_id)
     if not split or split.tenant_id!=c.tenant_id: raise HTTPException(409,'Pagamento misto sem detalhamento')
     for k,v in [('PIX',split.pix),('Dinheiro',split.cash),('Cartão',split.card)]: totals[k]+=v
-  expected=c.initial+totals['Dinheiro']+sum(m.amount if m.kind=='supply' else -m.amount if m.kind in ('withdrawal','refund') and m.payment=='Dinheiro' else 0 for m in ms)
+  for m in ms:
+   if m.kind=='refund' and m.payment in totals: totals[m.payment]-=m.amount
+  expected=c.initial+totals['Dinheiro']+sum(m.amount if m.kind=='supply' else -m.amount if m.kind=='withdrawal' and m.payment=='Dinheiro' else 0 for m in ms)
   return {**dump(c),'expected':c.expected if c.closed else expected,'totals':totals,'movements':[dump(m) for m in ms]}
  @app.get('/pdv/cash')
  def cash_status(u:User=Depends(actor),s=Depends(db)):
@@ -156,8 +158,20 @@ def install(app, Base, engine, db, actor, User, audit):
   x=get(s,Order,u,id,True); old=x.status; new=b.status
   transitions={'draft':['paid','cancelled'],'received':['diagnosis','cancelled'],'diagnosis':['approval','cancelled'],'approval':['waiting_parts','repairing','cancelled'],'waiting_parts':['repairing','cancelled'],'repairing':['testing'],'testing':['ready','repairing'],'ready':['paid'],'paid':['refunded'] if x.kind=='sale' else []}
   if new not in transitions.get(old,[]): raise HTTPException(409,'Transição não permitida')
-  if new=='refunded' and s.scalar(select(CashMovement).where(CashMovement.tenant_id==u.tenant_id,CashMovement.order_id==id)): raise HTTPException(409,'Estorno de venda vinculada ao caixa ainda não disponível')
   if new in ('cancelled','refunded') and not b.reason.strip(): raise HTTPException(422,'Informe o motivo')
+  if new=='refunded':
+   original=s.scalar(select(CashMovement).where(CashMovement.tenant_id==u.tenant_id,CashMovement.order_id==id,CashMovement.kind=='sale'))
+   if original:
+    c=get(s,CashSession,u,original.session_id,True)
+    split=s.get(PaymentSplit,id)
+    if split and split.tenant_id!=u.tenant_id: raise HTTPException(409,'Pagamento indisponível')
+    if split: amounts={'PIX':split.pix,'Dinheiro':split.cash,'Cartão':split.card}
+    elif x.payment in ('PIX','Dinheiro','Cartão'): amounts={x.payment:x.total}
+    else: raise HTTPException(409,'Pagamento original sem detalhamento')
+    if sum(amounts.values())!=x.total: raise HTTPException(409,'Valores originais inconsistentes')
+    if not c.closed and amounts.get('Dinheiro',0)>cash_summary(s,c)['expected']: raise HTTPException(409,'Saldo insuficiente no caixa original para estorno em dinheiro')
+    for method,amount in amounts.items():
+     if amount: s.add(CashMovement(id=uid(),tenant_id=u.tenant_id,session_id=c.id,kind='refund_closed' if c.closed else 'refund',amount=amount,payment=method,reason=('Estorno '+id+' · '+b.reason.strip())[:250],created=now()))
   if new=='paid' and b.payment not in ('PIX','Dinheiro','Cartão'): raise HTTPException(422,'Informe a forma de pagamento')
   if (new=='repairing' and old in ('approval','waiting_parts')) or (new=='paid' and x.kind=='sale') or new=='refunded':
    for l in sorted(json.loads(x.items),key=lambda l:l['product_id']):
