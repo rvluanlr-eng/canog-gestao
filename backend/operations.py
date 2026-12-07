@@ -177,19 +177,31 @@ def install(app, Base, engine, db, actor, User, audit):
  @app.get('/pdv/products')
  def pdv_products(u:User=Depends(actor),s=Depends(db)):
   return [{k:getattr(p,k) for k in ('id','name','sku','price','stock')} for p in rows(s,Product,u)]
+ def receipt(s,u,x):
+  if x.tenant_id!=u.tenant_id or x.kind!='sale' or x.status!='paid': raise HTTPException(409,'Venda indisponível para confirmação')
+  movement=s.scalar(select(CashMovement).where(CashMovement.order_id==x.id,CashMovement.tenant_id==u.tenant_id))
+  if not movement: raise HTTPException(409,'Venda de outro operador')
+  session=get(s,CashSession,u,movement.session_id)
+  if session.operator_id!=u.id and u.role!='admin': raise HTTPException(403,'Venda de outro operador')
+  operator=s.get(User,session.operator_id)
+  split=s.get(PaymentSplit,x.id)
+  if split and split.tenant_id!=u.tenant_id: raise HTTPException(409,'Pagamento indisponível')
+  return {'operator':operator.email if operator else session.operator_id,'payments':{k:getattr(split,k) for k in ('pix','cash','card','received')} if split else None,'change':split.received-split.cash if split else 0,'id':x.id,'total':x.total,'discount':x.discount or 0,'subtotal':x.total+(x.discount or 0),'payment':x.payment,'paid_at':x.paid_at,'customer':x.customer,'items':[{k:l[k] for k in ('name','quantity','price')} for l in json.loads(x.items)]}
+ @app.get('/pdv/receipts')
+ def receipts(u:User=Depends(actor),s=Depends(db)):
+  q=select(Order).join(CashMovement,CashMovement.order_id==Order.id).join(CashSession,CashSession.id==CashMovement.session_id).where(Order.tenant_id==u.tenant_id,CashMovement.tenant_id==u.tenant_id,CashSession.tenant_id==u.tenant_id,Order.kind=='sale',Order.status=='paid')
+  if u.role!='admin': q=q.where(CashSession.operator_id==u.id)
+  return [{'id':x.id,'paid_at':x.paid_at,'total':x.total,'customer':x.customer} for x in s.scalars(q.order_by(Order.paid_at.desc()).limit(100)).all()]
+ @app.get('/pdv/receipts/{id}')
+ def get_receipt(id:str,u:User=Depends(actor),s=Depends(db)):
+  return receipt(s,u,get(s,Order,u,id))
  @app.post('/pdv/checkout')
  def pdv_checkout(b:Checkout,u:User=Depends(actor),s=Depends(db)):
   from sqlalchemy.exc import IntegrityError
   identifier=str(b.sale_id)
-  def receipt(x):
-   if x.tenant_id!=u.tenant_id or x.kind!='sale' or x.status!='paid': raise HTTPException(409,'Venda indisponível para confirmação')
-   movement=s.scalar(select(CashMovement).where(CashMovement.order_id==x.id,CashMovement.tenant_id==u.tenant_id))
-   if not movement or get(s,CashSession,u,movement.session_id).operator_id!=u.id: raise HTTPException(409,'Venda de outro operador')
-   split=s.get(PaymentSplit,x.id)
-   return {'payments':{k:getattr(split,k) for k in ('pix','cash','card','received')} if split else None,'change':split.received-split.cash if split else 0,'id':x.id,'total':x.total,'discount':x.discount or 0,'subtotal':x.total+(x.discount or 0),'payment':x.payment,'paid_at':x.paid_at,'customer':x.customer,'items':[{k:l[k] for k in ('name','quantity','price')} for l in json.loads(x.items)]}
   cash_lock(s,u)
   existing=s.get(Order,identifier)
-  if existing: return receipt(existing)
+  if existing: return receipt(s,u,existing)
   c=active_cash(s,u)
   if not c: raise HTTPException(409,'Abra o caixa antes de vender')
   if b.payment not in ('PIX','Dinheiro','Cartão','Misto'): raise HTTPException(422,'Selecione a forma de pagamento')
@@ -197,7 +209,7 @@ def install(app, Base, engine, db, actor, User, audit):
   for l in b.items: counts[l.product_id]=counts.get(l.product_id,0)+l.quantity
   products=[(get(s,Product,u,k,True),n) for k,n in sorted(counts.items())]
   existing=s.get(Order,identifier)
-  if existing: return receipt(existing)
+  if existing: return receipt(s,u,existing)
   subtotal=sum(p.price*n for p,n in products)
   if b.discount>subtotal: raise HTTPException(422,'Desconto superior ao subtotal')
   total=subtotal-b.discount
@@ -220,6 +232,6 @@ def install(app, Base, engine, db, actor, User, audit):
    audit(s,u,'pdv_sale_paid',identifier);s.commit()
   except IntegrityError:
    s.rollback();existing=s.get(Order,identifier)
-   if existing:return receipt(existing)
+   if existing:return receipt(s,u,existing)
    raise
-  return receipt(x)
+  return receipt(s,u,x)
