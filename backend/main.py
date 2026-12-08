@@ -183,6 +183,17 @@ class Document(Base):
  status:Mapped[str]=mapped_column(String(20),default='pending')
  uploaded_by:Mapped[str]=mapped_column(String(36))
  created_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=lambda:datetime.now(timezone.utc))
+class PersonDocument(Base):
+ __tablename__='person_documents'
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=lambda:str(uuid.uuid4()))
+ tenant_id:Mapped[str]=mapped_column(ForeignKey('tenants.id'),index=True)
+ customer_id:Mapped[str]=mapped_column(ForeignKey('customers.id'),index=True)
+ kind:Mapped[str]=mapped_column(String(40))
+ filename:Mapped[str]=mapped_column(String(200))
+ path:Mapped[str]=mapped_column(String(500))
+ mime:Mapped[str]=mapped_column(String(100))
+ created_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=lambda:datetime.now(timezone.utc))
+ __table_args__=(UniqueConstraint('customer_id','kind'),)
 class ContractLegalDetails(Base):
  __tablename__='contract_legal_details'
  contract_id:Mapped[str]=mapped_column(String(36),primary_key=True)
@@ -343,6 +354,7 @@ def validate_production_startup():
    if 'battery_health' not in columns: conn.execute(text('ALTER TABLE devices ADD COLUMN battery_health INTEGER'))
  PersonRole.__table__.create(engine,checkfirst=True)
  StaffAccess.__table__.create(engine,checkfirst=True)
+ PersonDocument.__table__.create(engine,checkfirst=True)
  provision_store_owner()
 
 @app.get('/health')
@@ -394,9 +406,17 @@ def set_person_role(s,cid,classification):
  if row: row.classification=classification
  else: s.add(PersonRole(customer_id=cid,classification=classification))
 
+def ensure_guarantor_available(s,u,guarantor,previous=None):
+ if not guarantor: return
+ s.scalar(select(Customer).where(Customer.id==guarantor,Customer.tenant_id==u.tenant_id).with_for_update())
+ q=select(Contract.id).where(Contract.tenant_id==u.tenant_id,Contract.guarantor_id==guarantor,Contract.status=='active')
+ if previous: q=q.where(Contract.id!=previous)
+ if s.scalar(q.limit(1)): raise HTTPException(409,'Fiador já vinculado a outro contrato ativo')
+
 def validate_parties(s,u,client,guarantor,previous=None):
  scoped(s,Customer,client,u)
  if guarantor: scoped(s,Customer,guarantor,u)
+ ensure_guarantor_available(s,u,guarantor,previous)
  if guarantor and client==guarantor: raise HTTPException(422,'Cliente não pode ser seu próprio fiador')
  roles=person_roles(s,u.tenant_id)
  for cid,role in ((client,'client'),(guarantor,'guarantor')):
@@ -404,8 +424,9 @@ def validate_parties(s,u,client,guarantor,previous=None):
 
 @app.get('/customers')
 def customers(u:User=Depends(actor),s:Session=Depends(db)):
+ busy=set(s.scalars(select(Contract.guarantor_id).where(Contract.tenant_id==u.tenant_id,Contract.status=='active')).all())
  roles=person_roles(s,u.tenant_id)
- return [{'id':c.id,'name':c.name,'phone':c.phone,'cpf':c.cpf,'email':c.email,'address':c.address,'roles':sorted(roles.get(c.id,set()))} for c in s.scalars(select(Customer).where(Customer.tenant_id==u.tenant_id)).all()]
+ return [{'id':c.id,'name':c.name,'phone':c.phone,'cpf':c.cpf,'email':c.email,'address':c.address,'roles':sorted(roles.get(c.id,set())), 'guarantor_busy':c.id in busy} for c in s.scalars(select(Customer).where(Customer.tenant_id==u.tenant_id)).all()]
 @app.post('/customers',status_code=201)
 def add_customer(body:CustomerIn,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
@@ -460,6 +481,7 @@ def activate(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
   if not template.exists() or not contract_template_issues(template.read_text(encoding='utf-8'))['ready_for_signature']:
    raise HTTPException(409,'Ativação bloqueada: modelo contratual não está finalizado')
  if not c.guarantor_id: raise HTTPException(409,'Fiador obrigatório')
+ ensure_guarantor_available(s,u,c.guarantor_id,c.id)
  if not c.signed_at or not c.delivered_at: raise HTTPException(409,'Registrar assinatura e entrega antes de ativar')
  docs=s.scalars(select(Document).where(Document.tenant_id==u.tenant_id,Document.contract_id==c.id)).all()
  latest={}
@@ -498,7 +520,7 @@ def edit_contract(contract_id:str,b:ContractEditIn,u:User=Depends(actor),s:Sessi
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  c=scoped(s,Contract,contract_id,u)
  if c.status not in ('draft','active'): raise HTTPException(409,'Contrato encerrado: edição bloqueada para preservar o encerramento')
- validate_parties(s,u,b.customer_id,b.guarantor_id)
+ validate_parties(s,u,b.customer_id,b.guarantor_id,c.id)
  device=scoped(s,Device,b.device_id,u)
  if device.id!=c.device_id:
   if device.status!='available' or s.scalar(select(Contract).where(Contract.tenant_id==u.tenant_id,Contract.device_id==device.id,Contract.status=='active')): raise HTTPException(409,'Aparelho indisponível')
@@ -1576,7 +1598,7 @@ def reset_operational(body:OperationalResetIn,u:User=Depends(actor),s:Session=De
  if not pw_verify(body.password,u.password_hash): raise HTTPException(403,'Senha incorreta')
  if body.confirmation!='APAGAR REGISTROS': raise HTTPException(400,'Confirmação incorreta')
  tenant=u.tenant_id
- names=['retail_movements','retail_orders','retail_products','collection_events','historical_receipts','historical_sales','documents','device_inspections','contract_legal_details','trade_ins','installments','portal_credentials','person_roles','contracts','devices','customers']
+ names=['person_documents','retail_movements','retail_orders','retail_products','collection_events','historical_receipts','historical_sales','documents','device_inspections','contract_legal_details','trade_ins','installments','portal_credentials','person_roles','contracts','devices','customers']
  tables=Base.metadata.tables
  actual=set(inspect(engine).get_table_names())
  if not set(names).issubset(actual) or actual-set(tables)-{'alembic_version'}:
@@ -1637,3 +1659,33 @@ def save_staff(b,u,s,identifier=None):
 def create_staff(b:StaffIn,u:User=Depends(actor),s:Session=Depends(db)): return save_staff(b,u,s)
 @app.put('/users/{identifier}')
 def update_staff(identifier:str,b:StaffIn,u:User=Depends(actor),s:Session=Depends(db)): return save_staff(b,u,s,identifier)
+
+
+PERSON_DOCUMENT_KINDS={'video','identity','residence','income'}
+@app.get('/customers/{customer_id}/documents')
+def person_documents(customer_id:str,u:User=Depends(actor),s:Session=Depends(db)):
+ scoped(s,Customer,customer_id,u)
+ return [{'id':d.id,'kind':d.kind,'filename':d.filename,'mime':d.mime} for d in s.scalars(select(PersonDocument).where(PersonDocument.tenant_id==u.tenant_id,PersonDocument.customer_id==customer_id)).all()]
+
+@app.post('/customers/{customer_id}/documents')
+async def save_person_document(customer_id:str,kind:str=Form(...),file:UploadFile=File(...),u:User=Depends(actor),s:Session=Depends(db)):
+ scoped(s,Customer,customer_id,u)
+ if kind not in PERSON_DOCUMENT_KINDS: raise HTTPException(422,'Categoria inválida')
+ if file.content_type not in ALLOWED or (kind=='video') != (file.content_type in ('video/mp4','video/quicktime')): raise HTTPException(415,'Formato não permitido para esta categoria')
+ raw=await file.read(MAX_UPLOAD+1)
+ if len(raw)>MAX_UPLOAD: raise HTTPException(413,'Arquivo acima do limite de 30 MB')
+ if not file_signature_ok(raw,file.content_type): raise HTTPException(415,'Conteúdo incompatível com o formato')
+ s.scalar(select(Customer).where(Customer.id==customer_id,Customer.tenant_id==u.tenant_id).with_for_update())
+ suffix={'application/pdf':'.pdf','image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp','video/mp4':'.mp4','video/quicktime':'.mov'}[file.content_type]
+ path=write_private(u.tenant_id,raw,suffix)
+ d=s.scalar(select(PersonDocument).where(PersonDocument.customer_id==customer_id,PersonDocument.tenant_id==u.tenant_id,PersonDocument.kind==kind))
+ if not d:
+  d=PersonDocument(tenant_id=u.tenant_id,customer_id=customer_id,kind=kind);s.add(d)
+ d.path=path;d.filename=(file.filename or 'arquivo')[:200];d.mime=file.content_type;d.created_at=datetime.now(timezone.utc)
+ s.flush();audit(s,u,'person.document_saved',d.id);s.commit();return {'id':d.id}
+
+@app.get('/customers/{customer_id}/documents/{document_id}')
+def get_person_document(customer_id:str,document_id:str,u:User=Depends(actor),s:Session=Depends(db)):
+ d=scoped(s,PersonDocument,document_id,u)
+ if d.customer_id!=customer_id: raise HTTPException(404,'Documento não encontrado')
+ return Response(content=read_private(d.path),media_type=d.mime,headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Disposition':'attachment'})
