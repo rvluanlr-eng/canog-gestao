@@ -1,11 +1,14 @@
 """Tenant-scoped retail and repair operations; amounts in integer cents."""
 from sqlalchemy import Column, String, Integer, Text, ForeignKey, select, UniqueConstraint
 from pydantic import BaseModel, Field
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, UploadFile, File
+from fastapi.responses import Response
+from io import BytesIO
+from xml.sax.saxutils import escape
 from datetime import datetime, timezone
 import uuid, json
 
-def install(app, Base, engine, db, actor, User, audit):
+def install(app, Base, engine, db, actor, User, audit, write_private, read_private, file_signature_ok):
  def uid(): return str(uuid.uuid4())
  class Product(Base):
   __tablename__='retail_products'
@@ -23,6 +26,11 @@ def install(app, Base, engine, db, actor, User, audit):
   __tablename__='retail_orders'
   id=Column(String(36),primary_key=True,default=uid); tenant_id=Column(String(36),index=True,nullable=False)
   kind=Column(String(20)); status=Column(String(40)); customer=Column(String(160)); phone=Column(String(40)); device=Column(String(160)); details=Column(Text); diagnosis=Column(Text); technician=Column(String(160)); deadline=Column(String(40)); warranty=Column(String(160)); items=Column(Text); labor=Column(Integer); discount=Column(Integer); total=Column(Integer); cost=Column(Integer); payment=Column(String(40)); created=Column(String(40)); paid_at=Column(String(40)); reason=Column(Text)
+ class RepairPhoto(Base):
+  __tablename__='repair_photos'
+  id=Column(String(36),primary_key=True,default=uid); tenant_id=Column(String(36),nullable=False,index=True)
+  order_id=Column(String(36),ForeignKey('retail_orders.id'),nullable=False,index=True)
+  filename=Column(String(200)); path=Column(Text,nullable=False); mime=Column(String(40)); created=Column(String(40))
  class CashSession(Base):
   __tablename__='pdv_cash_sessions'
   id=Column(String(36),primary_key=True,default=uid); tenant_id=Column(String(36),nullable=False,index=True); operator_id=Column(String(36),nullable=False,index=True); opened=Column(String(40),nullable=False); closed=Column(String(40)); initial=Column(Integer,nullable=False); counted=Column(Integer); expected=Column(Integer); active_key=Column(String(36),unique=True)
@@ -69,7 +77,7 @@ def install(app, Base, engine, db, actor, User, audit):
   if not n or p.stock+n<0: raise HTTPException(422,'Movimentação inválida ou estoque insuficiente: '+p.name)
   p.stock+=n; s.add(Entry(tenant_id=u.tenant_id,product_id=p.id,quantity=n,reason=reason,reference=ref,created=now()))
  @app.on_event('startup')
- def tables(): Base.metadata.create_all(engine,tables=[Product.__table__,Entry.__table__,Order.__table__,CashSession.__table__,CashMovement.__table__,PaymentSplit.__table__])
+ def tables(): Base.metadata.create_all(engine,tables=[Product.__table__,Entry.__table__,Order.__table__,CashSession.__table__,CashMovement.__table__,PaymentSplit.__table__,RepairPhoto.__table__])
  def cash_lock(s,u):
   # Serialize all cash actions for this operator on PostgreSQL.
   s.scalar(select(User).where(User.id==u.id).with_for_update())
@@ -121,6 +129,61 @@ def install(app, Base, engine, db, actor, User, audit):
  @app.get('/operations')
  def listing(u:User=Depends(actor),s=Depends(db)):
   return {'products':[dump(x) for x in rows(s,Product,u)],'orders':[dump(x) for x in rows(s,Order,u)],'movements':[dump(x) for x in rows(s,Entry,u)]}
+ @app.get('/operations/orders/{id}/photos')
+ def repair_photos(id:str,u:User=Depends(actor),s=Depends(db)):
+  repair_order(s,u,id)
+  return [{'id':p.id,'filename':p.filename} for p in photos(s,u,id)]
+ def repair_order(s,u,id,lock=False):
+  x=get(s,Order,u,id,lock)
+  if x.kind!='repair': raise HTTPException(404,'Ordem de serviço não encontrada')
+  return x
+ def photos(s,u,id):
+  return s.scalars(select(RepairPhoto).where(RepairPhoto.tenant_id==u.tenant_id,RepairPhoto.order_id==id).order_by(RepairPhoto.created)).all()
+ @app.post('/operations/orders/{id}/photos')
+ async def add_repair_photo(id:str,file:UploadFile=File(...),u:User=Depends(actor),s=Depends(db)):
+  repair_order(s,u,id,True)
+  if len(photos(s,u,id))>=10: raise HTTPException(422,'Limite de 10 fotos por OS')
+  raw=await file.read(5*1024*1024+1)
+  mime=file.content_type
+  extensions={'image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp'}
+  if len(raw)>5*1024*1024 or mime not in extensions or not file_signature_ok(raw,mime): raise HTTPException(422,'Envie uma imagem JPG, PNG ou WEBP de até 5 MB')
+  from PIL import Image, ImageOps
+  try:
+   with Image.open(BytesIO(raw)) as im:
+    if im.width*im.height>25000000: raise ValueError('Imagem muito grande')
+    im=ImageOps.exif_transpose(im).convert('RGB'); im.thumbnail((1600,1600)); buf=BytesIO(); im.save(buf,format='JPEG',quality=85)
+  except Exception: raise HTTPException(422,'Imagem inválida ou muito grande')
+  p=RepairPhoto(tenant_id=u.tenant_id,order_id=id,filename=(file.filename or 'foto')[:200],path=write_private(u.tenant_id,buf.getvalue(),'.jpg'),mime='image/jpeg',created=now());s.add(p);s.flush();audit(s,u,'repair_photo_added',p.id);s.commit();return {'id':p.id}
+ @app.get('/operations/orders/{id}/photos/{photo_id}')
+ def repair_photo(id:str,photo_id:str,u:User=Depends(actor),s=Depends(db)):
+  repair_order(s,u,id);p=get(s,RepairPhoto,u,photo_id)
+  if p.order_id!=id: raise HTTPException(404,'Foto não encontrada')
+  return Response(read_private(p.path),media_type=p.mime,headers={'Cache-Control':'no-store'})
+ @app.get('/operations/orders/{id}/pdf')
+ def repair_pdf(id:str,u:User=Depends(actor),s=Depends(db)):
+  x=repair_order(s,u,id)
+  from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image as PDFImage, KeepTogether
+  from reportlab.lib.styles import getSampleStyleSheet
+  from reportlab.lib.pagesizes import A4
+  from reportlab.lib import colors
+  from reportlab.lib.utils import ImageReader
+  styles=getSampleStyleSheet(); styles['Title'].textColor=colors.HexColor('#17334a'); buf=BytesIO(); story=[]
+  def line(label,value):
+   story.append(Paragraph('<b>'+escape(label)+':</b> '+escape(str(value or '—')).replace('\n','<br/>'),styles['BodyText']));story.append(Spacer(1,6))
+  def money(v): return 'R$ '+f'{(v or 0)/100:,.2f}'.replace(',','X').replace('.',',').replace('X','.')
+  story.append(Paragraph('CANOG | Ordem de serviço',styles['Title']))
+  line('OS',x.id);line('Entrada',x.created[:10] if x.created else '')
+  status={'received':'Recebido','diagnosis':'Diagnóstico','approval':'Aguardando aprovação','waiting_parts':'Aguardando peças','repairing':'Em manutenção','testing':'Em testes','ready':'Pronto para retirada','paid':'Finalizado / pago','cancelled':'Cancelado'}
+  for label,value in [('Status',status.get(x.status,x.status)),('Cliente',x.customer),('Telefone',x.phone),('Aparelho / IMEI',x.device),('Defeito e vistoria',x.details),('Diagnóstico',x.diagnosis),('Técnico',x.technician),('Previsão',x.deadline),('Garantia',x.warranty)]: line(label,value)
+  story.append(Paragraph('Peças e valores',styles['Heading2']))
+  for item in json.loads(x.items or '[]'): line(str(item['quantity'])+' × '+item['name'],money(item['price']*item['quantity']))
+  line('Mão de obra',money(x.labor));line('Desconto',money(x.discount));line('Total',money(x.total));line('Pagamento',x.payment)
+  story.append(Spacer(1,24));line('Assinatura do cliente','________________________________');line('Responsável','________________________________')
+  for i,p in enumerate(photos(s,u,id),1):
+   raw=read_private(p.path); reader=ImageReader(BytesIO(raw)); w,h=reader.getSize(); scale=min(450/w,300/h,1)
+   story.append(KeepTogether([Paragraph('Foto '+str(i),styles['Heading3']),PDFImage(BytesIO(raw),width=w*scale,height=h*scale),Spacer(1,12)]))
+  SimpleDocTemplate(buf,pagesize=A4,title='Ordem de serviço CANOG').build(story)
+  return Response(buf.getvalue(),media_type='application/pdf',headers={'Cache-Control':'no-store','Content-Disposition':f'attachment; filename="OS-{x.id}.pdf"'})
  @app.post('/operations/products')
  def product(b:ProductIn,u:User=Depends(actor),s=Depends(db)):
   if s.scalar(select(Product).where(Product.tenant_id==u.tenant_id,Product.sku==b.sku)): raise HTTPException(409,'Código já cadastrado')

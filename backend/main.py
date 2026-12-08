@@ -57,6 +57,7 @@ def staff_route(path,method,p):
  if path=='/installments' and method=='GET': return bool(p & {'finance','collections','contracts','dashboard'})
  if path.startswith('/installments/'): return 'finance' in p
  if path.startswith('/collections/'): return 'collections' in p
+ if path.startswith('/operations/orders/') and ('/photos' in path or path.endswith('/pdf')): return 'operations' in p
  if path.startswith('/operations'): return 'operations' in p or (method=='GET' and bool(p & {'dashboard','finance','reports'}))
  if path.startswith('/dashboard'): return bool(p & {'dashboard','reports'})
  if path.startswith('/reports/'): return 'reports' in p
@@ -1577,7 +1578,7 @@ async def confirm_history(file:UploadFile=File(...),u:User=Depends(actor),s:Sess
 
 # New modules use the same authenticated tenant and database.
 from operations import install as install_operations
-install_operations(app, Base, engine, db, actor, User, audit)
+install_operations(app, Base, engine, db, actor, User, audit, write_private, read_private, file_signature_ok)
 
 # Temporary technical reset: disabled unless explicitly enabled in Render.
 class OperationalResetIn(BaseModel):
