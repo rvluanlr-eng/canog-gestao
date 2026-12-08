@@ -145,18 +145,20 @@ def install(app, Base, engine, db, actor, User, audit):
   x.items=json.dumps(lines,ensure_ascii=False); x.total=total; x.cost=sum(l['cost']*l['quantity'] for l in lines)
  @app.post('/operations/orders/{kind}')
  def order(kind:str,b:OrderIn,u:User=Depends(actor),s=Depends(db)):
+  if kind=='sale': raise HTTPException(409,'Registre vendas exclusivamente pelo PDV.')
   if kind not in ('sale','repair') or (kind=='sale' and (not b.items or b.labor)) or (kind=='repair' and not (b.customer.strip() and b.device.strip())): raise HTTPException(422,'Dados da operação incompletos')
   x=Order(tenant_id=u.tenant_id,kind=kind,status='draft' if kind=='sale' else 'received',created=now()); quote(s,u,b,x); s.add(x); s.flush(); audit(s,u,'retail_order',x.id); s.commit(); return dump(x)
  @app.put('/operations/orders/{id}')
  def edit_order(id:str,b:OrderIn,u:User=Depends(actor),s=Depends(db)):
   x=get(s,Order,u,id,True)
   if x.status not in ('draft','received','diagnosis','approval','waiting_parts'): raise HTTPException(409,'Orçamento bloqueado nesta etapa')
-  if x.kind=='sale' and (not b.items or b.labor): raise HTTPException(422,'Venda inválida')
+  if x.kind=='sale': raise HTTPException(409,'Vendas não podem ser editadas na gestão. Cancele o rascunho e utilize o PDV.')
   quote(s,u,b,x); audit(s,u,'retail_order_edit',id); s.commit(); return dump(x)
  @app.post('/operations/orders/{id}/action')
  def action(id:str,b:Action,u:User=Depends(actor),s=Depends(db)):
   x=get(s,Order,u,id,True); old=x.status; new=b.status
   transitions={'draft':['paid','cancelled'],'received':['diagnosis','cancelled'],'diagnosis':['approval','cancelled'],'approval':['waiting_parts','repairing','cancelled'],'waiting_parts':['repairing','cancelled'],'repairing':['testing'],'testing':['ready','repairing'],'ready':['paid'],'paid':['refunded'] if x.kind=='sale' else []}
+  if x.kind=='sale' and new=='paid': raise HTTPException(409,'Finalize vendas exclusivamente pelo PDV.')
   if new not in transitions.get(old,[]): raise HTTPException(409,'Transição não permitida')
   if new in ('cancelled','refunded') and not b.reason.strip(): raise HTTPException(422,'Informe o motivo')
   if new=='refunded':
