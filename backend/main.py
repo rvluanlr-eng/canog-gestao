@@ -48,7 +48,7 @@ def staff_route(path,method,p):
  if path=='/simulate': return 'simulator' in p
  if path=='/customers': return bool(p & ({'customers','contracts','finance','collections','documents','operations'} if method=='GET' else {'customers'}))
  if path.startswith('/customers/'): return 'customers' in p
- if path.startswith('/devices/') and method=='PATCH': return 'inventory' in p
+ if path.startswith('/devices/') and method in ('PATCH','DELETE'): return 'inventory' in p
  if path=='/devices': return bool(p & ({'inventory','contracts'} if method=='GET' else {'inventory'}))
  if path=='/contracts' and method=='GET': return bool(p & {'contracts','finance','collections','documents','dashboard'})
  if path.startswith('/contracts/') and path.endswith('/documents'): return 'documents' in p
@@ -445,24 +445,59 @@ def update_customer(customer_id:str,body:CustomerIn,u:User=Depends(actor),s:Sess
  s.commit()
  return {'saved':True,'id':customer.id}
 
+class DeviceEdit(DeviceMetadata):
+ model:Optional[str]=Field(default=None,min_length=2,max_length=120)
+ imei:Optional[IMEI]=None
+ cost_cents:Optional[int]=Field(default=None,ge=0)
+ color:Optional[str]=Field(default=None,max_length=60)
+ capacity:Optional[str]=Field(default=None,max_length=60)
+ status:Optional[str]=None
+
+def device_links(s,u,d):
+ statuses=s.scalars(select(Contract.status).where(Contract.tenant_id==u.tenant_id,Contract.device_id==d.id)).all()
+ trade=s.scalar(select(TradeIn.id).where(TradeIn.tenant_id==u.tenant_id,TradeIn.device_id==d.id).limit(1))
+ return statuses,bool(trade)
+
+def device_flags(s,u,d):
+ statuses,trade=device_links(s,u,d)
+ return {'can_edit_full':not trade and all(x=='draft' for x in statuses) and d.status in ('available','inactive'), 'can_delete':not statuses and not trade and d.status in ('available','inactive'), 'can_toggle':not any(x in ('draft','active') for x in statuses) and d.status in ('available','inactive')}
+
 @app.get('/devices')
 def devices(u:User=Depends(actor),s:Session=Depends(db)):
- return [{'id':d.id,'model':d.model,'imei':d.imei,'cost_cents':d.cost_cents,'status':d.status,'capacity':d.capacity,'color':d.color,'serial_number':d.serial_number,'battery_health':d.battery_health} for d in s.scalars(select(Device).where(Device.tenant_id==u.tenant_id)).all()]
+ return [{'id':d.id,'model':d.model,'imei':d.imei,'cost_cents':d.cost_cents,'status':d.status,'capacity':d.capacity,'color':d.color,'serial_number':d.serial_number,'battery_health':d.battery_health,**device_flags(s,u,d)} for d in s.scalars(select(Device).where(Device.tenant_id==u.tenant_id)).all()]
 @app.post('/devices',status_code=201)
 def add_device(body:DeviceIn,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  if s.scalar(select(Device).where(Device.tenant_id==u.tenant_id,Device.imei==body.imei)): raise HTTPException(409,'IMEI já cadastrado')
  d=Device(tenant_id=u.tenant_id,**body.model_dump());s.add(d);s.flush();audit(s,u,'device.created',d.id);s.commit();return {'id':d.id}
 @app.patch('/devices/{device_id}')
-def update_device_metadata(device_id:str,body:DeviceMetadata,u:User=Depends(actor),s:Session=Depends(db)):
- d=scoped(s,Device,device_id,u)
- for key,value in body.model_dump(exclude_unset=True).items(): setattr(d,key,(value.strip() or None) if key=='serial_number' and value is not None else value)
- audit(s,u,'device.metadata_updated',d.id);s.commit();return {'saved':True,'id':d.id}
+def update_device_metadata(device_id:str,body:DeviceEdit,u:User=Depends(actor),s:Session=Depends(db)):
+ d=s.scalar(select(Device).where(Device.id==device_id,Device.tenant_id==u.tenant_id).with_for_update())
+ if not d: raise HTTPException(404,'Aparelho não encontrado')
+ flags=device_flags(s,u,d)
+ changes=body.model_dump(exclude_unset=True)
+ for key,value in changes.items():
+  if key=='status':
+   if not flags['can_toggle'] or value not in ('available','inactive'): raise HTTPException(409,'Alteração de situação não permitida')
+  elif key not in ('serial_number','battery_health'):
+   if not flags['can_edit_full']: raise HTTPException(409,'Dados contratuais ou financeiros protegidos')
+   if value is None: raise HTTPException(422,'Campo obrigatório: '+key)
+   if key=='imei' and s.scalar(select(Device.id).where(Device.tenant_id==u.tenant_id,Device.imei==value,Device.id!=d.id)): raise HTTPException(409,'IMEI já cadastrado')
+  setattr(d,key,(value.strip() or None) if key=='serial_number' and value is not None else value)
+ audit(s,u,'device.status_changed' if 'status' in changes else 'device.updated',d.id);s.commit();return {'saved':True,'id':d.id}
+
+@app.delete('/devices/{device_id}')
+def delete_device(device_id:str,u:User=Depends(actor),s:Session=Depends(db)):
+ d=s.scalar(select(Device).where(Device.id==device_id,Device.tenant_id==u.tenant_id).with_for_update())
+ if not d: raise HTTPException(404,'Aparelho não encontrado')
+ if not device_flags(s,u,d)['can_delete']: raise HTTPException(409,'Aparelho com vínculo ou histórico não pode ser excluído')
+ audit(s,u,'device.deleted',d.id);s.delete(d);s.commit();return {'deleted':True}
 @app.post('/contracts',status_code=201)
 def add_contract(body:ContractIn,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  validate_parties(s,u,body.customer_id,body.guarantor_id)
- d=scoped(s,Device,body.device_id,u)
+ d=s.scalar(select(Device).where(Device.id==body.device_id,Device.tenant_id==u.tenant_id).with_for_update())
+ if not d: raise HTTPException(404,'Aparelho não encontrado')
  if d.status!='available': raise HTTPException(409,'Aparelho indisponível')
  c=Contract(tenant_id=u.tenant_id,**body.model_dump());s.add(c);s.flush();audit(s,u,'contract.draft_created',c.id);s.commit();return {'id':c.id,'status':c.status}
 @app.patch('/contracts/{contract_id}/document-review')
@@ -522,7 +557,8 @@ def edit_contract(contract_id:str,b:ContractEditIn,u:User=Depends(actor),s:Sessi
  c=scoped(s,Contract,contract_id,u)
  if c.status not in ('draft','active'): raise HTTPException(409,'Contrato encerrado: edição bloqueada para preservar o encerramento')
  validate_parties(s,u,b.customer_id,b.guarantor_id,c.id)
- device=scoped(s,Device,b.device_id,u)
+ device=s.scalar(select(Device).where(Device.id==b.device_id,Device.tenant_id==u.tenant_id).with_for_update())
+ if not device: raise HTTPException(404,'Aparelho não encontrado')
  if device.id!=c.device_id:
   if device.status!='available' or s.scalar(select(Contract).where(Contract.tenant_id==u.tenant_id,Contract.device_id==device.id,Contract.status=='active')): raise HTTPException(409,'Aparelho indisponível')
   if c.status=='active':
