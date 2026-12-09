@@ -8,3 +8,12 @@
 
 .cpdv-receipt-history{margin:18px 24px;padding:18px;background:white;border-radius:14px;color:#0f172a}.cpdv-receipt-history>div{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #dbe4ef;flex-wrap:wrap}.cpdv-receipt-history button{background:#e8efff;color:#1745a0;padding:9px 13px}.cpdv-receipt-actions{display:grid;gap:10px;margin-top:16px}.cpdv-receipt-actions select{padding:8px;margin-left:8px}.cpdv-receipt small{overflow-wrap:anywhere}
 @media print{@page{margin:0}body:has(.cpdv-receipt){margin:0!important;background:white!important}body:has(.cpdv-receipt) .cpdv{display:block!important;background:white!important;min-height:0!important;padding:0!important} .cpdv:has(.cpdv-receipt)>:not(.cpdv-receipt){display:none!important}.cpdv .cpdv-receipt{box-sizing:border-box;width:80mm!important;max-width:100%!important;margin:0!important;padding:4mm!important;border:0!important;box-shadow:none!important;background:white!important;color:black!important;font:11px monospace!important;overflow-wrap:anywhere}.cpdv .cpdv-receipt[data-paper="58"]{width:58mm!important;padding:3mm!important}.cpdv-receipt-actions,.cpdv-success{display:none!important}.cpdv-receipt *{color:black!important}.cpdv-receipt-line{break-inside:avoid}.cpdv-receipt h1{font-size:18px!important}.cpdv-receipt h2{font-size:16px!important}}
+
+/* O terminal mantém superfícies claras nos dois temas para legibilidade operacional. */
+.cpdv input,.cpdv select,.cpdv textarea{background:#fff!important;color:#14243b!important;border-color:#cbd5e1!important;color-scheme:light}
+.cpdv option{background:#fff;color:#14243b}
+.cpdv .theme-toggle{padding:10px 14px;background:#fff;color:#1d4ed8;border:1px solid #cbd5e1}
+[data-theme=light] .cpdv-top,[data-theme=light] .cpdv-sale-head{background:#fff;color:#14243b;border-bottom:1px solid #dbe3ee}
+[data-theme=light] .cpdv-top small,[data-theme=light] .cpdv-sale-head small{color:#475569}
+[data-theme=light] .cpdv-mark{color:#fff}
+[data-theme=light] .cpdv-nav,[data-theme=light] .cpdv-sale-head>span{background:#e0edff;color:#1e40af}
