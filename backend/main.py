@@ -196,6 +196,12 @@ class PersonDocument(Base):
  created_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=lambda:datetime.now(timezone.utc))
  __table_args__=(UniqueConstraint('customer_id','kind'),)
 class ContractLegalDetails(Base):
+ customer_instagram:Mapped[str]=mapped_column(String(120),default="")
+ guarantor_instagram:Mapped[str]=mapped_column(String(120),default="")
+ guarantor_marital_status:Mapped[str]=mapped_column(String(120),default="")
+ device_condition:Mapped[str]=mapped_column(String(120),default="")
+ entry_payment_method:Mapped[str]=mapped_column(String(120),default="")
+ template_version:Mapped[int]=mapped_column(Integer,default=1)
  __tablename__='contract_legal_details'
  contract_id:Mapped[str]=mapped_column(String(36),primary_key=True)
  tenant_id:Mapped[str]=mapped_column(ForeignKey('tenants.id'),index=True)
@@ -209,6 +215,11 @@ class ContractLegalDetails(Base):
  contract_date:Mapped[Optional[date]]=mapped_column(nullable=True)
 
 class LegalDetailsIn(BaseModel):
+ customer_instagram:str=Field(default="",max_length=120)
+ guarantor_instagram:str=Field(default="",max_length=120)
+ guarantor_marital_status:str=Field(default="",max_length=120)
+ device_condition:str=Field(default="",max_length=120)
+ entry_payment_method:str=Field(default="",max_length=120)
  customer_postal_code:str=Field(default="",max_length=20)
  customer_marital_status:str=Field(default="",max_length=80)
  customer_occupation:str=Field(default="",max_length=120)
@@ -353,6 +364,12 @@ def validate_production_startup():
    columns={c['name'] for c in inspect(conn).get_columns('devices')}
    if 'serial_number' not in columns: conn.execute(text('ALTER TABLE devices ADD COLUMN serial_number VARCHAR(120)'))
    if 'battery_health' not in columns: conn.execute(text('ALTER TABLE devices ADD COLUMN battery_health INTEGER'))
+ ContractLegalDetails.__table__.create(engine,checkfirst=True)
+ with engine.begin() as conn:
+  cols={c['name'] for c in inspect(conn).get_columns('contract_legal_details')}
+  for key in ['customer_instagram', 'guarantor_instagram', 'guarantor_marital_status', 'device_condition', 'entry_payment_method']:
+   if key not in cols: conn.execute(text(f"ALTER TABLE contract_legal_details ADD COLUMN {key} VARCHAR(120) DEFAULT '' NOT NULL"))
+  if 'template_version' not in cols: conn.execute(text('ALTER TABLE contract_legal_details ADD COLUMN template_version INTEGER DEFAULT 1 NOT NULL'))
  PersonRole.__table__.create(engine,checkfirst=True)
  StaffAccess.__table__.create(engine,checkfirst=True)
  PersonDocument.__table__.create(engine,checkfirst=True)
@@ -889,7 +906,10 @@ def contract_pdf(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
  template=pathlib.Path(__file__).parent/'contract_modelo_aprovado.pdf'
  if not template.is_file(): raise HTTPException(503,'PDF jurídico aprovado não instalado no backend')
  try:
-  result=generate(template.read_bytes(),c,customer,guarantor,device,details)
+  if c.status=='draft' or details.template_version==2:
+   from legal_pdf_v2 import generate_v2
+   result=generate_v2(c,customer,guarantor,device,details)
+  else: result=generate(template.read_bytes(),c,customer,guarantor,device,details)
  except ValueError as exc: raise HTTPException(422,str(exc))
  audit(s,u,'contract.legal_pdf_generated',c.id);s.commit()
  return Response(content=result,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="contrato-canog-{c.id}.pdf"','Cache-Control':'no-store'})
@@ -1021,7 +1041,7 @@ def contract_template_issues(raw:str):
 
 def effective_legal_details(s, contract, details):
  from types import SimpleNamespace
- fields=('customer_postal_code','customer_marital_status','customer_occupation','guarantor_postal_code','activation_fee_cents','contract_end_date','inspection_date','contract_date')
+ fields=('customer_postal_code','customer_marital_status','customer_occupation','guarantor_postal_code','activation_fee_cents','contract_end_date','inspection_date','contract_date','customer_instagram','guarantor_instagram','guarantor_marital_status','device_condition','entry_payment_method','template_version')
  values={k:getattr(details,k,None) for k in fields}
  inspection=s.scalar(select(DeviceInspection).where(DeviceInspection.contract_id==contract.id,DeviceInspection.tenant_id==contract.tenant_id))
  if not values['contract_date'] and contract.signed_at: values['contract_date']=contract.signed_at.date()
@@ -1031,6 +1051,10 @@ def effective_legal_details(s, contract, details):
 def missing_legal_data(contract,customer,guarantor,device,details=None):
  required=[('Nome do cliente',customer.name),('CPF do cliente',customer.cpf),('Endereço do cliente',customer.address),('Telefone do cliente',customer.phone),('E-mail do cliente',customer.email),('Fiador',guarantor),('Nome do fiador',getattr(guarantor,'name',None)),('CPF do fiador',getattr(guarantor,'cpf',None)),('Endereço do fiador',getattr(guarantor,'address',None)),('Modelo do aparelho',device.model),('IMEI',device.imei),('Cor do aparelho',device.color),('Capacidade do aparelho',device.capacity),('Primeiro vencimento',contract.first_due)]
  required += [(label,getattr(details,key,None)) for label,key in [('CEP do cliente','customer_postal_code'),('CEP do fiador','guarantor_postal_code'),('Taxa de ativação','activation_fee_cents'),('Data de término','contract_end_date'),('Data da vistoria','inspection_date'),('Data do contrato','contract_date')]]
+ if contract.status=='draft' or getattr(details,'template_version',None)==2:
+  required += [('Número de série',device.serial_number),('Telefone do fiador',getattr(guarantor,'phone',None))]
+  required += [(label,getattr(details,key,None)) for label,key in [('Estado civil do cliente','customer_marital_status'),('Profissão do cliente','customer_occupation'),('Instagram do cliente','customer_instagram'),('Instagram do fiador','guarantor_instagram'),('Estado civil do fiador','guarantor_marital_status'),('Condição do aparelho','device_condition')]]
+  if contract.entry_cents: required.append(('Forma de pagamento da entrada',getattr(details,'entry_payment_method',None)))
  return [name for name,value in required if value is None or (isinstance(value,str) and not value.strip())]
 
 @app.get('/admin/deployment-readiness')
@@ -1063,6 +1087,7 @@ def update_legal_details(contract_id:str,b:LegalDetailsIn,u:User=Depends(actor),
  if not details:
   details=ContractLegalDetails(contract_id=contract_id,tenant_id=u.tenant_id)
   s.add(details)
+ if contract.status=='draft': details.template_version=2
  for key,value in b.model_dump().items(): setattr(details,key,value)
  audit(s,u,'contract.legal_details_updated',contract_id)
  s.commit()
@@ -1076,6 +1101,11 @@ def get_legal_details(contract_id:str,u:User=Depends(actor),s:Session=Depends(db
  saved=details is not None
  details=effective_legal_details(s,contract,details)
  return {'saved':saved,'contract_id':contract_id,
+  'customer_instagram':details.customer_instagram or '',
+  'guarantor_instagram':details.guarantor_instagram or '',
+  'guarantor_marital_status':details.guarantor_marital_status or '',
+  'device_condition':details.device_condition or '',
+  'entry_payment_method':details.entry_payment_method or '',
   'customer_postal_code':details.customer_postal_code,
   'customer_marital_status':details.customer_marital_status,
   'customer_occupation':details.customer_occupation,

@@ -1,0 +1,76 @@
+import io,re
+from pathlib import Path
+from xml.sax.saxutils import escape
+from calendar import monthrange
+from datetime import date
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.pagesizes import A4
+from reportlab.lib import colors
+from legal_pdf import brl,date_br
+
+def words(n):
+ if n<0: raise ValueError('Valor negativo')
+ small='zero um dois três quatro cinco seis sete oito nove dez onze doze treze quatorze quinze dezesseis dezessete dezoito dezenove'.split()
+ tens='zero dez vinte trinta quarenta cinquenta sessenta setenta oitenta noventa'.split()
+ hundreds='zero cento duzentos trezentos quatrocentos quinhentos seiscentos setecentos oitocentos novecentos'.split()
+ if n<20:return small[n]
+ if n<100:return tens[n//10]+(' e '+words(n%10) if n%10 else '')
+ if n==100:return 'cem'
+ if n<1000:return hundreds[n//100]+(' e '+words(n%100) if n%100 else '')
+ for base,singular,plural in [(1000000000,'bilhão','bilhões'),(1000000,'milhão','milhões'),(1000,'mil','mil')]:
+  if n>=base:
+   q,r=divmod(n,base); a='mil' if base==1000 and q==1 else words(q)+' '+(singular if q==1 else plural)
+   return a+((' e ' if r<100 or r%100==0 else ' ')+words(r) if r else '')
+def amount(c):
+ r,k=divmod(c,100); a=words(r)+(' real' if r==1 else ' reais') if r or not k else ''
+ if k:a+=(' e ' if a else '')+words(k)+(' centavo' if k==1 else ' centavos')
+ return 'R$ '+brl(c)+' ('+a.upper()+')'
+def quantity(n,unit):return f'{n} ({words(n).upper()}) {unit}'
+def duration(start,end):
+ if end<=start:raise ValueError('Data de término deve ser posterior à data do contrato/entrega.')
+ m=(end.year-start.year)*12+end.month-start.month
+ def shift(m):
+  y,mo=divmod(start.year*12+start.month-1+m,12);mo+=1
+  return date(y,mo,min(start.day,monthrange(y,mo)[1]))
+ if shift(m)>end:m-=1
+ d=(end-shift(m)).days
+ return ' E '.join(([quantity(m,'MÊS' if m==1 else 'MESES')] if m else [])+([quantity(d,'DIA' if d==1 else 'DIAS')] if d else []))
+def generate_v2(c,customer,guarantor,device,details):
+ v={}
+ for prefix,obj in [('customer',customer),('guarantor',guarantor)]:
+  for k in ('name','cpf','address','phone','email'):v[prefix+'_'+k]=getattr(obj,k,None)
+ for k in ('customer_marital_status','customer_occupation','customer_postal_code','guarantor_postal_code','customer_instagram','guarantor_instagram','guarantor_marital_status','device_condition','entry_payment_method'):v[k]=getattr(details,k,None)
+ for k in ('model','capacity','color','imei'):v[k]=getattr(device,k,None)
+ v['serial']=device.serial_number
+ if str(v['device_condition']).strip().lower() not in ('novo','seminovo'):raise ValueError('Informe condição do aparelho: Novo ou Seminovo.')
+ if not c.entry_cents:v['entry_payment_method']='Sem entrada em dinheiro'
+ required=[k for k,x in v.items() if k!='guarantor_email' and not str(x or '').strip()]
+ if required:raise ValueError('Preencha os dados complementares: '+', '.join(required))
+ start=c.delivered_at.date() if c.delivered_at else details.contract_date
+ entry=amount(c.entry_cents+c.trade_in_cents)+' de entrada ('+amount(c.entry_cents)+' em '+v['entry_payment_method'] if c.entry_cents else amount(c.trade_in_cents)+' de entrada ('
+ if c.trade_in_cents:entry+=(' e ' if c.entry_cents else '')+amount(c.trade_in_cents)+' em aparelho dado na troca'
+ if not c.entry_cents and not c.trade_in_cents:entry+='sem entrada'
+ entry+=') no ato da assinatura do contrato'
+ v.update(duration=duration(start,details.contract_end_date),end_date=date_br(details.contract_end_date),first_due=date_br(c.first_due),entry_description=entry,count=f'{c.installments_count} ({words(c.installments_count).upper()})',installment=amount(c.installment_cents),activation=amount(details.activation_fee_cents),residual=amount(c.residual_cents))
+ raw=Path(__file__).with_name('contract_v2.txt').read_text(encoding='utf8')
+ raw=re.sub(r'\{\{(\w+)\}\}',lambda m:str(v[m[1]]),raw)
+ out=io.BytesIO(); doc=SimpleDocTemplate(out,pagesize=A4,leftMargin=54,rightMargin=54,topMargin=50,bottomMargin=50)
+ body=ParagraphStyle('body',fontName='Times-Roman',fontSize=11,leading=15,spaceAfter=9,alignment=4)
+ heading=ParagraphStyle('heading',parent=body,fontName='Times-Bold',keepWithNext=True,alignment=0,spaceBefore=10)
+ small=ParagraphStyle('small',parent=body,fontName='Helvetica',fontSize=8,leading=10,spaceAfter=4,alignment=0)
+ story=[]
+ for line in raw.split('\n\n'):
+  line=line.strip()
+  if line:story.append(Paragraph(escape(line),heading if line.startswith(('CLÁUSULA','CONTRATO DE LOCAÇÃO')) else body))
+ story.extend([PageBreak(),Paragraph('CANOG — ANEXO I — Termo de Vistoria e Entrega do Aparelho',heading),Paragraph('Contrato assinado em: '+date_br(details.contract_date)+' | Data da vistoria: '+date_br(details.inspection_date),small),Paragraph('Antes de você levar o aparelho, vamos conferir tudo juntos. Marque cada item e, se notar qualquer coisa, escreva em Observações. Isso protege você e a loja.',small),Paragraph('1 Seus dados e o aparelho',heading),Paragraph(escape(f"Nome: {customer.name} | CPF: {customer.cpf} | Modelo: {device.model} | Capacidade: {device.capacity} | Cor: {device.color} | IMEI: {device.imei} | Condição: {v['device_condition']}"),small),Paragraph('2 Está tudo funcionando? marque Sim ou Não em cada item',heading)])
+ rows=[['O que conferimos','Como testamos com você','Sim','Não']]+[[a,b,'[ ]','[ ]'] for a,b in [('Liga e funciona normalmente','Ligamos o aparelho e navegamos pelos menus'),('Tela sem manchas, linhas ou pontos','Olhamos a tela com fundo branco e com fundo escuro'),('Toque funciona na tela inteira','Arrastamos um ícone por todos os cantos'),('Face ID','Cadastramos seu rosto e desbloqueamos'),('Câmeras traseira e frontal','Tiramos uma foto com cada uma'),('Som e microfone','Tocamos um som e gravamos um áudio'),('Ligação e chip','Fizemos uma ligação de teste'),('Botões','Liga/desliga, volume e silencioso'),('Carregamento','Conectamos no carregador e ele carregou'),('Wi-Fi e internet','Conectamos e abrimos uma página')]]
+ def table(rows,widths):
+  t=Table([[Paragraph(escape(x),small) for x in r] for r in rows],colWidths=widths);t.setStyle(TableStyle([('GRID',(0,0),(-1,-1),.4,colors.grey),('BACKGROUND',(0,0),(-1,0),colors.HexColor('#eeeeee')),('VALIGN',(0,0),(-1,-1),'TOP')]));return t
+ story.extend([table(rows,[170,245,35,35]),Paragraph('3 Bateria — Saúde da bateria: ________ % (vista juntos em Ajustes › Bateria › Saúde da Bateria)',small),Paragraph('4 Como está por fora? marque uma opção por linha',heading),table([['Parte do aparelho','Sem marcas','Riscos leves','Trincado ou amassado']]+[[x,'[ ]','[ ]','[ ]'] for x in ['Tela (frente)','Traseira','Laterais','Lentes das câmeras']],[160,100,100,125]),Paragraph('5 O que você está levando junto: [ ] Capa   [ ] Película aplicada   [ ] Carregador   [ ] Caixa',small),Paragraph('6 Observações — Algum risco, marca ou detalhe que você quer deixar anotado? Escreva aqui.',small),Paragraph('________________________________________________________________________________',small),Paragraph('7 Confirmação — [ ] Tiramos fotos do aparelho na sua frente   [ ] Gravamos o vídeo do teste',small),Paragraph('Eu conferi o aparelho junto com a Canog, testei os itens acima e confirmo que as informações deste termo estão corretas. As fotos e o vídeo feitos hoje fazem parte deste documento.',small),Spacer(1,15),Paragraph('__________________________                       __________________________',small),Paragraph('Assinatura do cliente                                      Canog — quem fez a conferência',small),Paragraph('Este termo é o Anexo I do contrato de locação do aparelho identificado acima e faz parte dele. Feito em 2 vias: uma fica com você, outra com a loja.',small),PageBreak(),Paragraph('CLÁUSULA DÉCIMA NONA – DAS DISPOSIÇÕES GERAIS',heading)])
+ for x in ['O presente contrato representa o acordo integral entre as partes, substituindo quaisquer outros acordos, propostas ou comunicações, orais ou escritas, anteriores a esta data.','Se qualquer disposição deste contrato for considerada nula, ilegal, ou inexequível, as demais disposições permanecerão em pleno vigor e efeito.','Este contrato obriga as partes, seus herdeiros e sucessores a qualquer título.']:story.append(Paragraph('• '+x,body))
+ story.append(Paragraph('Barra Mansa-RJ, '+date_br(details.contract_date),body))
+ for x in ['LOCADORA — CANOG IPHONES BM — Representante legal: CAIO HENRIQUE NOGUEIRA — CPF: 133.752.547-25','LOCATÁRIO — '+customer.name+' — CPF: '+customer.cpf,'FIADOR — '+guarantor.name+' — CPF: '+guarantor.cpf,'Testemunha — Nome: ____________________ CPF: ____________________']:
+  story.extend([Spacer(1,35),Paragraph('________________________________________',body),Paragraph(escape(x),body)])
+ def footer(canvas,doc):canvas.setFont('Times-Roman',9);canvas.drawCentredString(A4[0]/2,25,f'Página {doc.page}')
+ doc.build(story,onFirstPage=footer,onLaterPages=footer);return out.getvalue()
