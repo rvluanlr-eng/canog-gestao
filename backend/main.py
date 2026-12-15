@@ -1053,8 +1053,7 @@ def missing_legal_data(contract,customer,guarantor,device,details=None):
  required += [(label,getattr(details,key,None)) for label,key in [('CEP do cliente','customer_postal_code'),('CEP do fiador','guarantor_postal_code'),('Taxa de ativação','activation_fee_cents'),('Data de término','contract_end_date'),('Data da vistoria','inspection_date'),('Data do contrato','contract_date')]]
  if contract.status=='draft' or getattr(details,'template_version',None)==2:
   required += [('Número de série',device.serial_number),('Telefone do fiador',getattr(guarantor,'phone',None))]
-  required += [(label,getattr(details,key,None)) for label,key in [('Estado civil do cliente','customer_marital_status'),('Profissão do cliente','customer_occupation'),('Instagram do cliente','customer_instagram'),('Instagram do fiador','guarantor_instagram'),('Estado civil do fiador','guarantor_marital_status'),('Condição do aparelho','device_condition')]]
-  if contract.entry_cents: required.append(('Forma de pagamento da entrada',getattr(details,'entry_payment_method',None)))
+  required += [(label,getattr(details,key,None)) for label,key in [('Estado civil do cliente','customer_marital_status'),('Profissão do cliente','customer_occupation')]]
  return [name for name,value in required if value is None or (isinstance(value,str) and not value.strip())]
 
 @app.get('/admin/deployment-readiness')

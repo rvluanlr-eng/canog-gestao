@@ -43,17 +43,26 @@ def generate_v2(c,customer,guarantor,device,details):
  for k in ('customer_marital_status','customer_occupation','customer_postal_code','guarantor_postal_code','customer_instagram','guarantor_instagram','guarantor_marital_status','device_condition','entry_payment_method'):v[k]=getattr(details,k,None)
  for k in ('model','capacity','color','imei'):v[k]=getattr(device,k,None)
  v['serial']=device.serial_number
- if str(v['device_condition']).strip().lower() not in ('novo','seminovo'):raise ValueError('Informe condição do aparelho: Novo ou Seminovo.')
+ optional={'customer_instagram','guarantor_instagram','guarantor_marital_status','device_condition','entry_payment_method'}
+ for k in optional:v[k]=str(v[k] or '').strip()
+ if v['device_condition'] and v['device_condition'].lower() not in ('novo','seminovo'):raise ValueError('Informe condição do aparelho: Novo ou Seminovo.')
  if not c.entry_cents:v['entry_payment_method']='Sem entrada em dinheiro'
- required=[k for k,x in v.items() if k!='guarantor_email' and not str(x or '').strip()]
+ required=[k for k,x in v.items() if k not in optional|{'guarantor_email'} and not str(x or '').strip()]
  if required:raise ValueError('Preencha os dados complementares: '+', '.join(required))
  start=c.delivered_at.date() if c.delivered_at else details.contract_date
- entry=amount(c.entry_cents+c.trade_in_cents)+' de entrada ('+amount(c.entry_cents)+' em '+v['entry_payment_method'] if c.entry_cents else amount(c.trade_in_cents)+' de entrada ('
+ entry=amount(c.entry_cents+c.trade_in_cents)+' de entrada ('+amount(c.entry_cents)+(' em '+v['entry_payment_method'] if v['entry_payment_method'] else '') if c.entry_cents else amount(c.trade_in_cents)+' de entrada ('
  if c.trade_in_cents:entry+=(' e ' if c.entry_cents else '')+amount(c.trade_in_cents)+' em aparelho dado na troca'
  if not c.entry_cents and not c.trade_in_cents:entry+='sem entrada'
  entry+=') no ato da assinatura do contrato'
  v.update(duration=duration(start,details.contract_end_date),end_date=date_br(details.contract_end_date),first_due=date_br(c.first_due),entry_description=entry,count=f'{c.installments_count} ({words(c.installments_count).upper()})',installment=amount(c.installment_cents),activation=amount(details.activation_fee_cents),residual=amount(c.residual_cents))
  raw=Path(__file__).with_name('contract_v2.txt').read_text(encoding='utf8')
+ for k in ('customer_instagram','guarantor_instagram'):
+  if not v[k]:raw=raw.replace(', Instagram: {{'+k+'}}','')
+ if not v['guarantor_marital_status']:raw=raw.replace(', {{guarantor_marital_status}}','')
+ if not v['device_condition']:raw=raw.replace('Condição: {{device_condition}}\n\n','')
+ if not v['customer_instagram']:
+  raw=raw.replace('• O perfil de Instagram informado é de sua titularidade;\n\n','').replace('• Autoriza sua utilização como meio complementar de identificação, comunicação contratual, prevenção à fraude e eventual localização para fins contratuais.\n\n','')
+ if not v['guarantor_instagram']:raw=raw.replace('seus dados e perfil de Instagram','seus dados')
  raw=re.sub(r'\{\{(\w+)\}\}',lambda m:str(v[m[1]]),raw)
  out=io.BytesIO(); doc=SimpleDocTemplate(out,pagesize=A4,leftMargin=54,rightMargin=54,topMargin=50,bottomMargin=50)
  body=ParagraphStyle('body',fontName='Times-Roman',fontSize=11,leading=15,spaceAfter=9,alignment=4)
@@ -63,7 +72,7 @@ def generate_v2(c,customer,guarantor,device,details):
  for line in raw.split('\n\n'):
   line=line.strip()
   if line:story.append(Paragraph(escape(line),heading if line.startswith(('CLÁUSULA','CONTRATO DE LOCAÇÃO')) else body))
- story.extend([PageBreak(),Paragraph('CANOG — ANEXO I — Termo de Vistoria e Entrega do Aparelho',heading),Paragraph('Contrato assinado em: '+date_br(details.contract_date)+' | Data da vistoria: '+date_br(details.inspection_date),small),Paragraph('Antes de você levar o aparelho, vamos conferir tudo juntos. Marque cada item e, se notar qualquer coisa, escreva em Observações. Isso protege você e a loja.',small),Paragraph('1 Seus dados e o aparelho',heading),Paragraph(escape(f"Nome: {customer.name} | CPF: {customer.cpf} | Modelo: {device.model} | Capacidade: {device.capacity} | Cor: {device.color} | IMEI: {device.imei} | Condição: {v['device_condition']}"),small),Paragraph('2 Está tudo funcionando? marque Sim ou Não em cada item',heading)])
+ story.extend([PageBreak(),Paragraph('CANOG — ANEXO I — Termo de Vistoria e Entrega do Aparelho',heading),Paragraph('Contrato assinado em: '+date_br(details.contract_date)+' | Data da vistoria: '+date_br(details.inspection_date),small),Paragraph('Antes de você levar o aparelho, vamos conferir tudo juntos. Marque cada item e, se notar qualquer coisa, escreva em Observações. Isso protege você e a loja.',small),Paragraph('1 Seus dados e o aparelho',heading),Paragraph(escape(f"Nome: {customer.name} | CPF: {customer.cpf} | Modelo: {device.model} | Capacidade: {device.capacity} | Cor: {device.color} | IMEI: {device.imei}"+(f" | Condição: {v['device_condition']}" if v['device_condition'] else '')),small),Paragraph('2 Está tudo funcionando? marque Sim ou Não em cada item',heading)])
  rows=[['O que conferimos','Como testamos com você','Sim','Não']]+[[a,b,'[ ]','[ ]'] for a,b in [('Liga e funciona normalmente','Ligamos o aparelho e navegamos pelos menus'),('Tela sem manchas, linhas ou pontos','Olhamos a tela com fundo branco e com fundo escuro'),('Toque funciona na tela inteira','Arrastamos um ícone por todos os cantos'),('Face ID','Cadastramos seu rosto e desbloqueamos'),('Câmeras traseira e frontal','Tiramos uma foto com cada uma'),('Som e microfone','Tocamos um som e gravamos um áudio'),('Ligação e chip','Fizemos uma ligação de teste'),('Botões','Liga/desliga, volume e silencioso'),('Carregamento','Conectamos no carregador e ele carregou'),('Wi-Fi e internet','Conectamos e abrimos uma página')]]
  def table(rows,widths):
   t=Table([[Paragraph(escape(x),small) for x in r] for r in rows],colWidths=widths);t.setStyle(TableStyle([('GRID',(0,0),(-1,-1),.4,colors.grey),('BACKGROUND',(0,0),(-1,0),colors.HexColor('#eeeeee')),('VALIGN',(0,0),(-1,-1),'TOP')]));return t
