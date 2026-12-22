@@ -41,7 +41,6 @@ export default function LoginScreen({login,setLogin,onSubmit,error,onPortal,load
   <div className="canog-login-visual" aria-hidden="true">
    <div className="canog-login-photo"></div>
    <div className="canog-login-frame"><i></i><i></i><i></i><i></i></div>
-   <div className="canog-login-visual-title"><span></span><strong>Aparelhos, contratos<br/>e financeiro.</strong></div>
   </div>
  </main>;
 }
