@@ -1,0 +1,47 @@
+/* Login administrativo CANOG — estilos isolados, sem alterar o painel ou portal. */
+.canog-login{min-height:100vh;min-height:100dvh;display:grid;grid-template-columns:minmax(385px,42%) minmax(0,1fr);background:#090f1c;color:#f2f6ff;color-scheme:dark}
+.canog-login-main{position:relative;display:flex;flex-direction:column;min-height:100vh;min-height:100dvh;padding:clamp(28px,4.4vw,70px);background:radial-gradient(ellipse at 0% 0%,#172945 0%,#0e182a 42%,#0a1220 100%);border-right:1px solid #ffffff13;z-index:1}
+.canog-login-brand{display:flex;align-items:center;gap:16px;align-self:flex-start}
+.canog-login-brand img{display:block;width:clamp(158px,15vw,232px);height:auto;mix-blend-mode:screen;margin-left:-5px}
+.canog-login-brand>span{font-size:11px;font-weight:800;letter-spacing:3px;color:#8fcbff;border-left:1px solid #465873;padding:13px 0 13px 16px}
+.canog-login-content{flex:1;display:flex;align-items:center;justify-content:center;padding:40px 0}
+.canog-login-form{width:100%;max-width:420px}
+.canog-login-form h1{font-size:clamp(29px,3vw,41px);line-height:1.14;font-weight:750;letter-spacing:-1.5px;margin:0 0 12px;color:#fff}
+.canog-login-intro{color:#b1bed1;font-size:14px;line-height:1.65;margin:0 0 32px}
+.canog-login-label{display:block;font-size:13px;font-weight:600;color:#e7eefc;margin:0 0 9px}
+.canog-login-input{display:flex;align-items:center;gap:13px;border:1px solid #334964;background:#152238;border-radius:9px;min-height:56px;padding:0 15px;margin-bottom:22px;color:#a1b6d3;transition:border-color .18s,box-shadow .18s}
+.canog-login-input:focus-within{border-color:#4b99ff;box-shadow:0 0 0 3px #3b8cff25}
+.canog-login-input>svg{flex-shrink:0}
+.canog-login .canog-login-input input{flex:1;min-width:0;width:100%;border:0!important;background:transparent!important;color:#f5f8ff!important;padding:15px 0;outline:none!important;border-radius:0;font-size:14px;box-shadow:none!important}
+.canog-login-input input::placeholder{color:#90a0b7;opacity:1}
+.canog-login-password{display:flex;align-items:center;justify-content:center;border:0;border-radius:6px;background:transparent;color:#aebcd2;padding:7px;margin-right:-7px;flex-shrink:0}
+.canog-login-password:hover{background:#ffffff12;color:#fff}
+.canog-login-submit{width:100%;display:flex;align-items:center;justify-content:center;gap:12px;min-height:56px;margin-top:12px;padding:15px 18px;background:linear-gradient(105deg,#225be2,#167ed9);color:#fff;border:1px solid #4e97ff;border-radius:9px;font-size:14px;font-weight:700;box-shadow:0 12px 27px #1463dc30;transition:background .18s,box-shadow .18s,transform .18s}
+.canog-login-submit:hover:not(:disabled){background:linear-gradient(105deg,#2868f7,#1b8be9);box-shadow:0 12px 30px #1c74eb55;transform:translateY(-1px)}
+.canog-login-submit:disabled{opacity:.7;cursor:wait}
+.canog-login-divider{height:1px;background:#ffffff17;margin:26px 0 15px}
+.canog-login-portal{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;min-height:43px;border:1px solid #324a69;border-radius:9px;background:#112035;color:#bbd4f4;padding:10px 12px;font-weight:600;font-size:13px}
+.canog-login-portal:hover{background:#1c3553;color:#fff;border-color:#5b9deb}
+.canog-login-form:not(form) .canog-login-portal{margin-top:12px}
+.canog-login-portal-arrow{margin-left:3px}
+.canog-login-error{border:1px solid #b4475a;background:#4b2434;color:#ffe3e9;font-size:13px;line-height:1.5;padding:12px;border-radius:8px;margin:0 0 15px}
+.canog-login button:focus-visible{outline:2px solid #83d3ff;outline-offset:3px}
+.canog-login-footer{display:flex;align-items:center;gap:9px;color:#90a3be;font-size:11px;font-weight:500}
+.canog-login-footer svg{color:#99badf;flex-shrink:0}
+.canog-login-visual{position:relative;min-width:0;min-height:100%;overflow:hidden;background:#09101b;isolation:isolate}
+.canog-login-photo{position:absolute;inset:0;background-image:linear-gradient(180deg,#050b1500 40%,#050b15dd 100%),linear-gradient(90deg,#0a142a40 0%,transparent 35%),url('/canog-login-celulares.webp');background-size:cover;background-position:center}
+.canog-login-visual:after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(125deg,#050a1580 0%,transparent 30%,transparent 72%,#050b1544 100%)}
+.canog-login-frame{position:absolute;inset:clamp(20px,2.7vw,42px);pointer-events:none;z-index:2}
+.canog-login-frame i{position:absolute;width:21px;height:21px;border-color:#ffffff46;border-style:solid;border-width:0}
+.canog-login-frame i:nth-child(1){top:0;left:0;border-top-width:1px;border-left-width:1px;border-color:#5dbaff}
+.canog-login-frame i:nth-child(2){top:0;right:0;border-top-width:1px;border-right-width:1px}
+.canog-login-frame i:nth-child(3){bottom:0;left:0;border-bottom-width:1px;border-left-width:1px}
+.canog-login-frame i:nth-child(4){bottom:0;right:0;border-bottom-width:1px;border-right-width:1px;border-color:#5dbaff}
+.canog-login-visual-title{position:absolute;z-index:3;bottom:clamp(48px,7vh,80px);left:clamp(45px,5vw,80px);right:35px;display:grid;gap:8px}
+.canog-login-visual-title span{width:42px;height:3px;background:#43a5ff;margin-bottom:8px}
+.canog-login-visual-title strong{font-size:clamp(25px,3.3vw,46px);font-weight:750;letter-spacing:-.7px;line-height:1.12;color:#fff}
+@keyframes canog-login-spin{to{transform:rotate(360deg)}}
+.canog-login-spin{animation:canog-login-spin 1s linear infinite}
+@media(max-width:860px){.canog-login{grid-template-columns:minmax(340px,48%) minmax(0,1fr)}.canog-login-main{padding:30px}.canog-login-visual-title{left:30px;right:25px;bottom:45px}.canog-login-frame{inset:17px}}
+@media(max-width:640px){.canog-login{display:flex;flex-direction:column}.canog-login-visual{display:none}.canog-login-main{min-height:100vh;min-height:100dvh;padding:28px 25px 26px;border-right:0;background:radial-gradient(ellipse at 12% 0%,#20395c,#101e31 45%,#0a1220 100%)}.canog-login-content{padding:38px 0 30px}.canog-login-brand{width:100%;max-width:420px;align-self:center}.canog-login-form h1{font-size:33px}.canog-login-footer{width:100%;max-width:420px;align-self:center}.canog-login-intro{margin-bottom:27px}}
+@media(prefers-reduced-motion:reduce){.canog-login *{transition:none!important}.canog-login-spin{animation:none}}
