@@ -2,7 +2,7 @@
 import os, uuid, hashlib, hmac, secrets, io, calendar, re, base64, mimetypes, pathlib, json
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timedelta, timezone, date
-from typing import Optional
+from typing import Optional, Literal
 import jwt
 from fastapi import Request, FastAPI, Depends, HTTPException, Header, UploadFile, File, Form, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -41,25 +41,49 @@ class StaffAccess(Base):
  permissions:Mapped[str]=mapped_column(Text,default='[]')
  revision:Mapped[int]=mapped_column(Integer,default=0)
 
-MODULES={'pdv','simulator','customers','inventory','contracts','operations','finance','collections','documents','dashboard','reports'}
+MODULES={'pdv','simulator','customers','inventory','contracts','retail','maintenance','finance','collections','documents','dashboard','reports'}
+OPERATIONS_READ={'retail','maintenance','dashboard','finance','reports'}
+CONSOLIDATED_OPERATIONS={'dashboard','finance','reports'}
+
+def normalize_permissions(values):
+ # Existing employees with the old combined permission retain both modules.
+ p=set(values)
+ if 'operations' in p:
+  p.remove('operations'); p.update(('retail','maintenance'))
+ return p & MODULES
+
+def permissions_for(u):
+ return MODULES.copy() if u.role=='admin' else getattr(u,'_module_permissions',set())
+
 def staff_route(path,method,p):
- if path=='/auth/me': return True
+ p=normalize_permissions(p)
+ if path=='/auth/me': return method=='GET'
  if path.startswith('/pdv/'): return 'pdv' in p
  if path=='/simulate': return 'simulator' in p
- if path=='/customers': return bool(p & ({'customers','contracts','finance','collections','documents','operations'} if method=='GET' else {'customers'}))
+ if path=='/customers': return bool(p & ({'customers','contracts','finance','collections','documents','maintenance'} if method=='GET' else {'customers'}))
  if path.startswith('/customers/'): return 'customers' in p
  if path.startswith('/devices/') and method in ('PATCH','DELETE'): return 'inventory' in p
  if path=='/devices': return bool(p & ({'inventory','contracts'} if method=='GET' else {'inventory'}))
  if path=='/contracts' and method=='GET': return bool(p & {'contracts','finance','collections','documents','dashboard'})
  if path.startswith('/contracts/') and path.endswith('/documents'): return 'documents' in p
- if path.startswith('/documents/'): return 'documents' in p
+ if path.startswith('/documents/'):
+  if method=='GET' and path.endswith('/download'): return bool(p & {'documents','finance'})
+  return 'documents' in p
  if path=='/contracts' or path.startswith('/contracts/'): return 'contracts' in p
  if path=='/installments' and method=='GET': return bool(p & {'finance','collections','contracts','dashboard'})
  if path.startswith('/installments/'): return 'finance' in p
  if path.startswith('/collections/'): return 'collections' in p
- if path.startswith('/operations/orders/') and ('/photos' in path or path.endswith('/pdf')): return 'operations' in p
- if path.startswith('/operations'): return 'operations' in p or (method=='GET' and bool(p & {'dashboard','finance','reports'}))
- if path.startswith('/dashboard'): return bool(p & {'dashboard','reports'})
+ if path=='/operations' and method=='GET': return bool(p & OPERATIONS_READ)
+ if path=='/operations/products' or path.startswith('/operations/products/'): return 'retail' in p
+ if path.startswith('/operations/orders/'):
+  parts=path.split('/')
+  if len(parts)>=5 and parts[4] in ('photos','pdf'): return 'maintenance' in p
+  if len(parts)==4 and method=='POST': return parts[3]=='repair' and 'maintenance' in p
+  if len(parts)==4 and method=='PUT': return 'maintenance' in p
+  # The handler additionally checks the stored order kind before allowing an action.
+  if len(parts)==5 and parts[4]=='action' and method=='POST': return bool(p & {'retail','maintenance'})
+  return False
+ if path=='/dashboard' or path.startswith('/dashboard/'): return 'dashboard' in p
  if path.startswith('/reports/'): return 'reports' in p
  if path=='/portal/access': return 'contracts' in p
  return False
@@ -85,6 +109,7 @@ class Device(Base):
  model:Mapped[str]=mapped_column(String(120))
  imei:Mapped[str]=mapped_column(String(20))
  cost_cents:Mapped[int]=mapped_column(Integer)
+ sale_price_cents:Mapped[Optional[int]]=mapped_column(Integer,nullable=True,default=None)
  color:Mapped[str]=mapped_column(String(60),default='')
  capacity:Mapped[str]=mapped_column(String(60),default='')
  serial_number:Mapped[Optional[str]]=mapped_column(String(120),nullable=True)
@@ -273,7 +298,7 @@ async def friendly_validation(request:Request, exc:RequestValidationError):
  for error in exc.errors():
   field=str(error.get('loc', [''])[-1]); kind=error.get('type','')
   logging.getLogger('canog.validation').warning('Validação: %s %s %s',request.method,field,kind)
-  label={'imei':'IMEI','cpf':'CPF','email':'e-mail','name':'nome','model':'modelo','password':'senha','cost_cents':'custo','first_due':'primeiro vencimento','file':'arquivo','serial_number':'número de série','battery_health':'saúde da bateria (0 a 100)'}.get(field)
+  label={'imei':'IMEI','cpf':'CPF','email':'e-mail','name':'nome','model':'modelo','password':'senha','cost_cents':'custo','sale_price_cents':'valor de venda','status':'status','first_due':'primeiro vencimento','file':'arquivo','serial_number':'número de série','battery_health':'saúde da bateria (0 a 100)'}.get(field)
   if field=='imei': msg='Informe um IMEI com 15 números.'
   elif field=='cpf': msg='Confira o CPF informado.'
   elif kind=='missing': msg=f'Preencha o campo {label}.' if label else 'Preencha os campos obrigatórios.'
@@ -281,11 +306,14 @@ async def friendly_validation(request:Request, exc:RequestValidationError):
   if msg not in messages: messages.append(msg)
  return JSONResponse(status_code=422,content={'detail':' '.join(messages)})
 
+DEVICE_MANUAL_STATUSES=('available','inactive','maintenance')
+
 class DeviceMetadata(BaseModel):
+ sale_price_cents:Optional[int]=Field(default=None,ge=0,le=2147483647,strict=True)
  serial_number:Optional[str]=Field(default=None,max_length=120)
  battery_health:Optional[int]=Field(default=None,ge=0,le=100,strict=True)
 
-class DeviceIn(DeviceMetadata): model:str=Field(min_length=2); imei:IMEI; cost_cents:int=Field(ge=0); color:str=''; capacity:str=''
+class DeviceIn(DeviceMetadata): model:str=Field(min_length=2); imei:IMEI; cost_cents:int=Field(ge=0); color:str=''; capacity:str=''; status:Literal['available','inactive','maintenance']='available'
 class ContractIn(BaseModel): customer_id:str; guarantor_id:Optional[str]=None; device_id:str; installments_count:int=Field(ge=1,le=60); installment_cents:int=Field(ge=1); entry_cents:int=Field(default=0,ge=0); trade_in_cents:int=Field(default=0,ge=0); residual_cents:int=Field(default=0,ge=0); first_due:Optional[datetime]=None
 class DocsIn(BaseModel): approved:bool
 
@@ -311,7 +339,8 @@ def actor(request:Request,authorization:Optional[str]=Header(None),s:Session=Dep
  if u.role=='staff':
   access=s.get(StaffAccess,u.id)
   if not access or not access.enabled or payload.get('rev')!=access.revision: raise HTTPException(401,'Sessão encerrada')
-  if not staff_route(request.url.path,request.method,set(json.loads(access.permissions))): raise HTTPException(403,'Permissão insuficiente')
+  u._module_permissions=normalize_permissions(json.loads(access.permissions))
+  if not staff_route(request.url.path,request.method,u._module_permissions): raise HTTPException(403,'Permissão insuficiente')
  elif u.role!='admin': raise HTTPException(403,'Perfil inválido')
  return u
 
@@ -360,10 +389,12 @@ def validate_production_startup():
   if engine.dialect.name=='postgresql':
    conn.execute(text('ALTER TABLE devices ADD COLUMN IF NOT EXISTS serial_number VARCHAR(120)'))
    conn.execute(text('ALTER TABLE devices ADD COLUMN IF NOT EXISTS battery_health INTEGER'))
+   conn.execute(text('ALTER TABLE devices ADD COLUMN IF NOT EXISTS sale_price_cents INTEGER'))
   else:
    columns={c['name'] for c in inspect(conn).get_columns('devices')}
    if 'serial_number' not in columns: conn.execute(text('ALTER TABLE devices ADD COLUMN serial_number VARCHAR(120)'))
    if 'battery_health' not in columns: conn.execute(text('ALTER TABLE devices ADD COLUMN battery_health INTEGER'))
+   if 'sale_price_cents' not in columns: conn.execute(text('ALTER TABLE devices ADD COLUMN sale_price_cents INTEGER'))
  ContractLegalDetails.__table__.create(engine,checkfirst=True)
  with engine.begin() as conn:
   cols={c['name'] for c in inspect(conn).get_columns('contract_legal_details')}
@@ -442,6 +473,9 @@ def validate_parties(s,u,client,guarantor,previous=None):
 
 @app.get('/customers')
 def customers(u:User=Depends(actor),s:Session=Depends(db)):
+ if not permissions_for(u) & {'customers','contracts','finance','collections','documents'}:
+  # Maintenance needs only the contact selector, not personal records or documents.
+  return [{'id':c.id,'name':c.name,'phone':c.phone} for c in s.scalars(select(Customer).where(Customer.tenant_id==u.tenant_id)).all()]
  busy=set(s.scalars(select(Contract.guarantor_id).where(Contract.tenant_id==u.tenant_id,Contract.status=='active')).all())
  roles=person_roles(s,u.tenant_id)
  return [{'id':c.id,'name':c.name,'phone':c.phone,'cpf':c.cpf,'email':c.email,'address':c.address,'roles':sorted(roles.get(c.id,set())), 'guarantor_busy':c.id in busy} for c in s.scalars(select(Customer).where(Customer.tenant_id==u.tenant_id)).all()]
@@ -477,11 +511,11 @@ def device_links(s,u,d):
 
 def device_flags(s,u,d):
  statuses,trade=device_links(s,u,d)
- return {'can_edit_full':not trade and all(x=='draft' for x in statuses) and d.status in ('available','inactive'), 'can_delete':not statuses and not trade and d.status in ('available','inactive'), 'can_toggle':not any(x in ('draft','active') for x in statuses) and d.status in ('available','inactive')}
+ return {'can_edit_full':not trade and all(x=='draft' for x in statuses) and d.status in DEVICE_MANUAL_STATUSES, 'can_delete':not statuses and not trade and d.status in DEVICE_MANUAL_STATUSES, 'can_toggle':not any(x in ('draft','active') for x in statuses) and d.status in DEVICE_MANUAL_STATUSES}
 
 @app.get('/devices')
 def devices(u:User=Depends(actor),s:Session=Depends(db)):
- return [{'id':d.id,'model':d.model,'imei':d.imei,'cost_cents':d.cost_cents,'status':d.status,'capacity':d.capacity,'color':d.color,'serial_number':d.serial_number,'battery_health':d.battery_health,**device_flags(s,u,d)} for d in s.scalars(select(Device).where(Device.tenant_id==u.tenant_id)).all()]
+ return [{'id':d.id,'model':d.model,'imei':d.imei,'cost_cents':d.cost_cents,'sale_price_cents':d.sale_price_cents,'status':d.status,'capacity':d.capacity,'color':d.color,'serial_number':d.serial_number,'battery_health':d.battery_health,**device_flags(s,u,d)} for d in s.scalars(select(Device).where(Device.tenant_id==u.tenant_id)).all()]
 @app.post('/devices',status_code=201)
 def add_device(body:DeviceIn,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
@@ -495,8 +529,9 @@ def update_device_metadata(device_id:str,body:DeviceEdit,u:User=Depends(actor),s
  changes=body.model_dump(exclude_unset=True)
  for key,value in changes.items():
   if key=='status':
-   if not flags['can_toggle'] or value not in ('available','inactive'): raise HTTPException(409,'Alteração de situação não permitida')
-  elif key not in ('serial_number','battery_health'):
+   if not flags['can_toggle'] or value not in DEVICE_MANUAL_STATUSES: raise HTTPException(409,'Alteração de situação não permitida')
+  # The asking price is inventory metadata, not a historical purchase or contract value.
+  elif key not in ('serial_number','battery_health','sale_price_cents'):
    if not flags['can_edit_full']: raise HTTPException(409,'Dados contratuais ou financeiros protegidos')
    if value is None: raise HTTPException(422,'Campo obrigatório: '+key)
    if key=='imei' and s.scalar(select(Device.id).where(Device.tenant_id==u.tenant_id,Device.imei==value,Device.id!=d.id)): raise HTTPException(409,'IMEI já cadastrado')
@@ -687,6 +722,7 @@ def dashboard_receipts(u:User=Depends(actor),s:Session=Depends(db)):
  ps=s.scalars(select(Installment).where(Installment.tenant_id==u.tenant_id,Installment.status=='paid')).all()
  return [{'amount':p.amount_cents,'date':p.paid_at.isoformat() if p.paid_at else None} for p in ps if p.id not in historical]+[{'amount':r.amount_cents,'date':r.paid_at.isoformat() if r.paid_at else None} for r in historical.values()]
 
+@app.get('/reports/overview')
 @app.get('/dashboard')
 def dashboard(u:User=Depends(actor),s:Session=Depends(db)):
  contracts=s.scalars(select(Contract).where(Contract.tenant_id==u.tenant_id)).all()
@@ -812,6 +848,10 @@ def document_review(document_id:str,b:StatusIn,u:User=Depends(actor),s:Session=D
 def document_download(document_id:str,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Acesso restrito')
  d=scoped(s,Document,document_id,u)
+ if 'documents' not in permissions_for(u):
+  # Finance can verify installment proofs, never other contractual documents.
+  if 'finance' not in permissions_for(u) or d.kind!='pix_proof' or not s.scalar(select(Installment.id).where(Installment.tenant_id==u.tenant_id,Installment.contract_id==d.contract_id,Installment.proof_id==d.id).limit(1)):
+   raise HTTPException(403,'Permissão insuficiente')
  return Response(content=read_private(d.path),media_type=d.mime,headers={'Content-Disposition':'attachment; filename="documento"','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
 
 @app.get('/settings')
@@ -1643,7 +1683,7 @@ async def confirm_history(file:UploadFile=File(...),u:User=Depends(actor),s:Sess
 
 # New modules use the same authenticated tenant and database.
 from operations import install as install_operations
-install_operations(app, Base, engine, db, actor, User, audit, write_private, read_private, file_signature_ok)
+install_operations(app, Base, engine, db, actor, User, audit, write_private, read_private, file_signature_ok, permissions_for, CONSOLIDATED_OPERATIONS)
 
 # Temporary technical reset: disabled unless explicitly enabled in Render.
 class OperationalResetIn(BaseModel):
@@ -1687,15 +1727,15 @@ class StaffIn(BaseModel):
  email:str=Field(min_length=3,max_length=200)
  password:str=Field(default='',max_length=512)
  enabled:bool=True
- permissions:list[str]=Field(default_factory=list,max_length=11)
+ permissions:list[str]=Field(default_factory=list,max_length=13)
 
 def staff_view(u,a):
- return {'id':u.id,'email':u.email,'name':a.name,'enabled':a.enabled,'permissions':json.loads(a.permissions)}
+ return {'id':u.id,'email':u.email,'name':a.name,'enabled':a.enabled,'permissions':sorted(normalize_permissions(json.loads(a.permissions)))}
 
 @app.get('/auth/me')
 def auth_me(u:User=Depends(actor),s:Session=Depends(db)):
  a=s.get(StaffAccess,u.id) if u.role=='staff' else None
- return {'role':u.role,'email':u.email,'permissions':json.loads(a.permissions) if a else sorted(MODULES)}
+ return {'role':u.role,'email':u.email,'permissions':sorted(normalize_permissions(json.loads(a.permissions))) if a else sorted(MODULES)}
 
 def require_manager(u):
  if u.role!='admin': raise HTTPException(403,'Apenas administrador')
@@ -1708,7 +1748,8 @@ def list_staff(u:User=Depends(actor),s:Session=Depends(db)):
 def save_staff(b,u,s,identifier=None):
  require_manager(u)
  email=b.email.strip().lower(); name=b.name.strip(); perms=set(b.permissions)
- if len(name)<2 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or not perms<=MODULES: raise HTTPException(422,'Dados inválidos')
+ if len(name)<2 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or not perms<=(MODULES|{'operations'}): raise HTTPException(422,'Dados inválidos')
+ perms=normalize_permissions(perms)
  if (not identifier or b.password) and len(b.password)<12: raise HTTPException(422,'Senha deve ter pelo menos 12 caracteres')
  other=s.scalar(select(User).where(User.email==email))
  if other and other.id!=identifier: raise HTTPException(409,'E-mail já cadastrado')
