@@ -1,3 +1,4 @@
+import ProposalFolder from './ProposalFolder.jsx';
 import PDV from './PDV.jsx';
 import Overview from './Overview.jsx';
 import Operations from './Operations.jsx';
@@ -396,20 +397,6 @@ return <div className="app"><aside className={'sidebar '+(menu?'show':'')}><div 
      setPage('Contratos');setMenu(false);
    };
 
-const mensagem = [
-    'SIMULAÇÃO CANOG',
-    `Produto: ${sim.produto || 'Aparelho'}`,
-    `Venda: ${reais(venda)}`,
-    `Entrada total: ${reais(entradaTotal)} (${diluicao}x no dinheiro)`,
-    `Entrada no ato em dinheiro: ${reais(fluxoEntrada.entradas[0])}`,
-    ...fluxoEntrada.entradas.slice(1).map((valor, i) => `Entrada no período ${i + 1}: ${reais(valor)}`),
-    `Parcelamento: ${n}x de ${reais(calculo.valorParcela)}`,
-    `Periodicidade: ${periodo}`,
-    `Total previsto: ${reais(calculo.totalRecebido)}`,
-    'Condições sujeitas a confirmação.'
-  ].join('\n');
-
-
   return (
     <div className="canog-simulator">
       <section className="panel sim-overview">
@@ -423,7 +410,7 @@ const mensagem = [
         </div>
         <div className="actions sim-overview-actions">
           {allowed('Contratos')&&<button type="button" className="primary" disabled={entradaInvalida} onClick={transferirParaContrato}>Criar contrato</button>}
-          <button type="button" className="secondary" disabled={entradaInvalida} onClick={()=>window.open('https://wa.me/?text='+encodeURIComponent(mensagem),'_blank','noopener,noreferrer')}>Enviar proposta <ExternalLink size={14}/></button>
+          <ProposalFolder disabled={entradaInvalida} proposal={{product:sim.produto,priceCents:sim.price_cents,cashEntryCents:sim.entry_cents,tradeInCents:sim.trade_in_cents,installmentCents:Math.round(calculo.valorParcela*100),count:n,period:periodo,entryParts:diluicao}}/>
         </div>
       </section>
       {entradaInvalida&&<p className="error" role="alert">A entrada em dinheiro e o aparelho de troca não podem superar o valor de venda. Corrija a entrada antes de gerar contrato ou proposta.</p>}
