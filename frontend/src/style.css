@@ -69,3 +69,65 @@ textarea{width:100%;min-width:0;font:inherit}
 :root[data-theme=light]:not(:has(.staff-login)) .sidebar .brand-lockup span{color:#63caff}
 :root[data-theme=light]:not(:has(.staff-login)) .sidebar button.active{background:#2563eb;border-color:#60a5fa;color:#fff;box-shadow:none}
 :root[data-theme=light]:not(:has(.staff-login)) .sidebar button.active svg{color:#fff}
+
+/* Simulador CANOG — organização responsiva; os temas globais são preservados. */
+.canog-simulator{display:grid;gap:17px;min-width:0}
+.canog-simulator .panel{margin:0;min-width:0;padding:20px}
+.canog-simulator .sim-overview{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px}
+.canog-simulator .sim-overview-text h2{margin:0 0 5px;font-size:18px}
+.canog-simulator .sim-overview-text span{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.canog-simulator .sim-overview-values{display:flex;gap:18px;flex-wrap:wrap}
+.canog-simulator .sim-overview-values>div{display:grid;gap:4px}
+.canog-simulator .sim-overview-values small,.canog-simulator .sim-result-parcel small{font-size:12px;color:var(--muted)}
+.canog-simulator .sim-overview-values strong{font-size:18px;font-variant-numeric:tabular-nums}
+.canog-simulator .sim-layout{display:grid;grid-template-columns:minmax(300px,.85fr) minmax(0,1.35fr);gap:18px;align-items:start}
+.canog-simulator .sim-parameters h2{display:flex;align-items:center;gap:9px;margin-bottom:6px}
+.canog-simulator .sim-parameters h2 svg{color:var(--accent)}
+.canog-simulator .sim-section{padding:18px 0;border-bottom:1px solid var(--line)}
+.canog-simulator .sim-section:last-child{border-bottom:0;padding-bottom:0}
+.canog-simulator .sim-section label{margin:0 0 9px}
+.canog-simulator .sim-input-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.canog-simulator .sim-input-pair input{padding:10px}
+.canog-simulator .sim-choice{margin-bottom:12px}
+.canog-simulator .sim-choice button{flex:1;white-space:nowrap;padding:8px 5px}
+.canog-simulator .sim-control-heading{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
+.canog-simulator .sim-control-heading h3{margin:0;font-size:15px}
+.canog-simulator .sim-control-heading strong{font-size:24px;color:var(--accent);font-variant-numeric:tabular-nums}
+.canog-simulator .sim-range, :root[data-theme] .canog-simulator input.sim-range{appearance:none;-webkit-appearance:none;display:block;width:100%;height:26px;padding:0!important;background:transparent!important;border:none!important;border-radius:0;cursor:pointer;margin:7px 0 0;box-shadow:none!important}
+.canog-simulator .sim-range::-webkit-slider-runnable-track{height:8px;border-radius:999px;background:linear-gradient(to right,var(--accent) 0%,var(--accent) var(--sim-range-fill),var(--chart-track,var(--line)) var(--sim-range-fill),var(--chart-track,var(--line)) 100%)}
+.canog-simulator .sim-range::-moz-range-track{height:8px;border-radius:999px;background:linear-gradient(to right,var(--accent) 0%,var(--accent) var(--sim-range-fill),var(--chart-track,var(--line)) var(--sim-range-fill),var(--chart-track,var(--line)) 100%)}
+.canog-simulator .sim-range::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;width:20px;height:20px;margin-top:-6px;border:2px solid var(--accent);background:var(--surface);border-radius:50%;box-shadow:0 1px 5px #0002}
+.canog-simulator .sim-range::-moz-range-thumb{width:16px;height:16px;border:2px solid var(--accent);background:var(--surface);border-radius:50%}
+.canog-simulator .sim-range:focus-visible{outline:2px solid var(--accent)!important;outline-offset:3px}
+.canog-simulator .sim-range:disabled{opacity:.45;cursor:not-allowed}
+.canog-simulator .sim-range-labels{display:flex;justify-content:space-between;color:var(--muted);font-size:11px;gap:6px;margin:0 0 11px}
+.canog-simulator .sim-shortcuts{gap:5px;margin:8px 0 14px}
+.canog-simulator .sim-shortcuts button{flex:1;min-height:30px;padding:6px 8px;font-size:11px}
+.canog-simulator .sim-entry-summary{display:flex;justify-content:space-between;gap:8px;margin:11px 0 16px;padding:10px;background:var(--surface2);border-radius:9px;font-size:13px}
+.canog-simulator p.sim-hint{font-size:12px;line-height:1.5;margin:9px 0}
+.canog-simulator .sim-suggestion{background:var(--surface2);border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:10px}
+.canog-simulator .sim-suggestion button{width:100%}
+.canog-simulator .sim-suggestion p{font-size:12px;margin-bottom:0}
+.canog-simulator .sim-results{display:grid;gap:16px;min-width:0}
+.canog-simulator .sim-key-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.canog-simulator .sim-key-metrics .stat{min-height:105px;padding:15px;gap:9px;margin:0}
+.canog-simulator .sim-key-metrics .stat strong{font-size:clamp(16px,1.6vw,23px);letter-spacing:-.35px;overflow-wrap:anywhere}
+.canog-simulator .sim-result-parcel{display:flex;align-items:end;justify-content:space-between;gap:10px;background:var(--surface2);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:10px;padding:16px;margin-bottom:16px}
+.canog-simulator .sim-result-parcel>div:first-child{display:grid;gap:6px}
+.canog-simulator .sim-result-parcel strong{font-size:clamp(22px,2.5vw,32px);color:var(--accent);font-variant-numeric:tabular-nums}
+.canog-simulator .sim-details-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.canog-simulator .sim-details-grid .stat{min-height:0;padding:13px 14px;gap:5px;background:var(--surface2);box-shadow:none}
+.canog-simulator .sim-details-grid .stat:before,.canog-simulator .sim-details-grid .stat:after{display:none}
+.canog-simulator .sim-details-grid .stat strong{font-size:20px;letter-spacing:0;overflow-wrap:anywhere}
+.canog-simulator .sim-recovery-chart{display:flex;align-items:flex-end;gap:5px;min-height:147px;overflow-x:auto;padding:8px 0}
+.canog-simulator .sim-recovery-column{flex:1 0 16px;min-width:16px;display:flex;flex-direction:column;align-items:center;gap:6px;color:var(--muted)}
+.canog-simulator .sim-recovery-bar{width:78%;background:var(--accent);border-radius:5px 5px 0 0}
+.canog-simulator .sim-recovery-bar.recovered{background:#15976d}
+.canog-simulator .sim-chart-legend{display:flex;flex-wrap:wrap;gap:12px;justify-content:center;color:var(--muted);font-size:11px}
+.canog-simulator .sim-chart-legend span{display:flex;gap:5px;align-items:center}
+.canog-simulator .sim-chart-legend i{width:9px;height:9px;background:var(--accent);border-radius:3px}
+.canog-simulator .sim-chart-legend i.recovered{background:#15976d}
+.canog-simulator .sim-schedule summary{cursor:pointer;font-weight:700}
+.canog-simulator .sim-schedule[open] summary{margin-bottom:10px}
+@media(max-width:1110px){.canog-simulator .sim-layout{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:720px){.canog-simulator .panel{padding:15px}.canog-simulator .sim-overview{align-items:start}.canog-simulator .sim-overview-actions{width:100%}.canog-simulator .sim-overview-actions button{flex:1}.canog-simulator .sim-key-metrics{gap:7px}.canog-simulator .sim-key-metrics .stat{padding:10px;min-height:100px}.canog-simulator .sim-key-metrics .stat small{font-size:11px}.canog-simulator .sim-details-grid .stat strong{font-size:17px}}

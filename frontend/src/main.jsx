@@ -324,6 +324,24 @@ return <div className="app"><aside className={'sidebar '+(menu?'show':'')}><div 
   const atualizar = (campo, valor) => {
     setSim(anterior => ({...anterior, [campo]: valor}));
   };
+  const limitar = (valor, min, max) => Math.min(max, Math.max(min, Number(valor) || 0));
+  const definirEntradaPercentual = percentual => {
+    const alvoCentavos = Math.round(Math.max(0, Number(sim.price_cents) || 0) * limitar(percentual, 0, 100) / 100);
+    atualizar('entry_cents', Math.max(0, alvoCentavos - Math.max(0, Number(sim.trade_in_cents) || 0)));
+  };
+  const controle = (titulo, valor, min, max, passo, onChange, texto, desabilitado=false) => (
+    <input className="sim-range" type="range" aria-label={titulo} aria-valuetext={texto}
+      min={min} max={max} step={passo} value={limitar(valor,min,max)}
+      disabled={desabilitado} onChange={e=>onChange(Number(e.target.value))}
+      style={{'--sim-range-fill':((limitar(valor,min,max)-min)/(max-min)*100)+'%'}}/>
+  );
+  const atalhos = (valores, atual, onChange, sufixo, titulo) => (
+    <div className="actions sim-shortcuts" aria-label={titulo}>
+      {valores.map(v=><button type="button" key={v}
+        className={Math.abs(atual-v)<0.01?'primary':'secondary'} aria-pressed={Math.abs(atual-v)<0.01}
+        onClick={()=>onChange(v)}>{v}{sufixo}</button>)}
+    </div>
+  );
 
   const campoDinheiro = (titulo, campo) => (
     <label>
@@ -335,7 +353,7 @@ return <div className="app"><aside className={'sidebar '+(menu?'show':'')}><div 
         value={(Number(sim[campo]) || 0) / 100}
         onChange={e => atualizar(
           campo,
-          Math.round(Number(e.target.value) * 100)
+          Math.max(0,Math.round((Number(e.target.value)||0) * 100))
         )}
       />
     </label>
@@ -352,12 +370,16 @@ return <div className="app"><aside className={'sidebar '+(menu?'show':'')}><div 
     ? entradaTotal / venda * 100
     : 0;
 
+  const entradaInvalida = entradaTotal > venda;
   const periodo = sim.periodo || 'Mensal';
+  const unidadePeriodo = periodo === 'Mensal' ? 'meses' : periodo === 'Semanal' ? 'semanas' : 'dias';
+  const rotuloJuros = periodo === 'Mensal' ? 'Juros mensais (%)' : periodo === 'Semanal' ? 'Juros semanais (%)' : 'Juros diários (%)';
   const diluicao = sim.diluicao || 1;
   const fluxoEntrada = calcularFluxoEntrada({custo, entradaDinheiro:entrada, troca,
     diluicao, parcelas:n, valorParcela:calculo.valorParcela});
 
      const transferirParaContrato = () => {
+     if(entradaInvalida)return;
      const dinheiroCent = Math.round(Math.max(0, entrada) * 100);
      const trocaCent = Math.round(Math.max(0, troca) * 100);
      const parcelaCent = Math.round(Math.max(0, calculo.valorParcela) * 100);
@@ -387,245 +409,122 @@ const mensagem = [
     'Condições sujeitas a confirmação.'
   ].join('\n');
 
+
   return (
-    <div style={{display:'grid', gap:18}}>
-      <section className="panel">
-        <h2>Simulador de Negociação</h2>
-        <p>Configure a proposta e acompanhe os resultados em tempo real.</p>
-
-        <div className="actions" style={{flexWrap:'wrap'}}>
-          <button
-            type="button"
-            className={modalidade === 'negociada' ? 'primary' : 'secondary'}
-            onClick={() => atualizar('mode', 'price')}
-          >
-            Negociada
-          </button>
-          <button
-            type="button"
-            className={modalidade === 'tabelada' ? 'primary' : 'secondary'}
-            onClick={() => atualizar('mode', 'negotiated')}
-          >
-            Tabelada
-          </button>
+    <div className="canog-simulator">
+      <section className="panel sim-overview">
+        <div className="sim-overview-text">
+          <h2>Simulador de Negociação</h2>
+          <span>{sim.produto || 'Informe o produto'}</span>
         </div>
-
-        <div className="form-grid">
-          <label>
-            Nome do produto
-            <input
-              placeholder="Ex.: iPhone 13 128GB"
-              value={sim.produto || ''}
-              onChange={e => atualizar('produto', e.target.value)}
-            />
-          </label>
-
-          <label>
-            Periodicidade
-            <select
-              value={periodo}
-              onChange={e => atualizar('periodo', e.target.value)}
-            >
-              <option>Mensal</option>
-              <option>Semanal</option>
-              <option>Diária</option>
-            </select>
-          </label>
-
-          {campoDinheiro('Custo do aparelho (R$)', 'cost_cents')}
-          {campoDinheiro('Valor de venda (R$)', 'price_cents')}
-          {campoDinheiro('Entrada em dinheiro (R$)', 'entry_cents')}
-          {campoDinheiro('Aparelho recebido na troca (R$)', 'trade_in_cents')}
-
-          <label>
-            Entrada diluída
-            <select
-              value={diluicao}
-              onChange={e => atualizar('diluicao', Number(e.target.value))}
-            >
-              <option value={1}>1x</option>
-              <option value={2}>2x</option>
-              <option value={3}>3x</option>
-            </select>
-          </label>
-
-          <label>
-            Quantidade de parcelas
-            <input
-              type="number"
-              min="1"
-              max="18"
-              step="1"
-              value={sim.count}
-              onChange={e => atualizar(
-                'count',
-                Math.min(18, Math.max(1, Number(e.target.value) || 1))
-              )}
-            />
-          </label>
-
-          {modalidade === 'negociada' ? (
-            <label>
-              Juros por período (%)
-              <input
-                type="number"
-                min="0"
-                max="100"
-                step="0.01"
-                value={sim.rate_pct}
-                onChange={e => atualizar('rate_pct', Number(e.target.value))}
-              />
-            </label>
-          ) : campoDinheiro(
-            'Valor fixo da parcela (R$)',
-            'negotiated_installment_cents'
-          )}
+        <div className="sim-overview-values">
+          <div><small>Parcela {periodo.toLowerCase()}</small><strong>{reais(calculo.valorParcela)}</strong></div>
+          <div><small>Total previsto</small><strong>{reais(calculo.totalRecebido)}</strong></div>
         </div>
-
-        <p>
-          Entrada total: <b>{reais(entradaTotal)}</b> — {' '}
-          {percentualEntrada.toFixed(1)}% da venda
-        </p>
-
-        <div className="actions" style={{flexWrap:'wrap'}}>
-          {[20, 35, 50, 70].map(p => (
-            <button
-              key={p}
-              type="button"
-              className="secondary"
-              onClick={() => {
-                atualizar('entry_cents', Math.round(venda * p * 10));
-              }}
-            >
-              Entrada {p}%
-            </button>
-          ))}
+        <div className="actions sim-overview-actions">
+          {allowed('Contratos')&&<button type="button" className="primary" disabled={entradaInvalida} onClick={transferirParaContrato}>Criar contrato</button>}
+          <button type="button" className="secondary" disabled={entradaInvalida} onClick={()=>window.open('https://wa.me/?text='+encodeURIComponent(mensagem),'_blank','noopener,noreferrer')}>Enviar proposta <ExternalLink size={14}/></button>
         </div>
-
-         {modalidade === 'negociada' && (
-           <div style={{margin:'18px 0',padding:16,border:'1px solid var(--chart-border)',borderRadius:10}}>
-             <h3 style={{marginTop:0}}>Valor da parcela desejado</h3>
-             <p>Informe quanto o cliente deseja pagar por período. O sistema sugere de 1 a 18 parcelas, com juros simples de 0% a 20% por período.</p>
-             <div className="form-grid">
-               {campoDinheiro('Parcela desejada (R$)', 'parcela_desejada_cents')}
-               <div style={{display:'flex',alignItems:'flex-end'}}>
-                 <button type="button" className="primary" disabled={!sugestao} onClick={() => {
-                   if (!sugestao) return;
-                   setSim(anterior => ({...anterior,count:sugestao.quantidade,rate_pct:sugestao.taxa}));
-                 }}>Aplicar sugestão</button>
-               </div>
-             </div>
-             {sugestao ? (
-               <p role="status">Sugestão: <b>{sugestao.quantidade}x de {reais(sugestao.parcela)}</b> com juros de <b>{sugestao.taxa.toFixed(2)}% por período</b>. Clique em Aplicar sugestão para atualizar o cálculo.</p>
-             ) : parcelaDesejada > 0 ? (
-               <p role="status">Não há combinação possível de 1 a 18 parcelas com juros entre 0% e 20% para esse valor. Ajuste a parcela desejada ou a entrada.</p>
-             ) : (
-               <p><small>Preencha a parcela desejada para receber uma sugestão.</small></p>
-             )}
-             <small>A sugestão é aproximada e considera juros simples. A taxa é calculada por período (mensal, semanal ou diário, conforme selecionado), sem conversão automática entre periodicidades.</small>
-           </div>
-         )}
-
-        <h3>Parcelamento</h3>
-        <div className="actions" style={{flexWrap:'wrap'}}>
-          {[1, 3, 6, 9, 12, 15, 18].map(q => (
-            <button
-              key={q}
-              type="button"
-              className={n === q ? 'primary' : 'secondary'}
-              onClick={() => atualizar('count', q)}
-            >
-              {q}x
-            </button>
-          ))}
-        </div>
-
-        {modalidade === 'negociada' && (
-          <>
-            <h3>Taxas rápidas</h3>
-            <div className="actions" style={{flexWrap:'wrap'}}>
-              {[3, 5, 8, 10, 12].map(t => (
-                <button
-                  key={t}
-                  type="button"
-                  className={taxa === t ? 'primary' : 'secondary'}
-                  onClick={() => atualizar('rate_pct', t)}
-                >
-                  {t}%
-                </button>
-              ))}
+      </section>
+      {entradaInvalida&&<p className="error" role="alert">A entrada em dinheiro e o aparelho de troca não podem superar o valor de venda. Corrija a entrada antes de gerar contrato ou proposta.</p>}
+      <div className="sim-layout">
+        <section className="panel sim-parameters">
+          <h2><Calculator size={19}/> Parâmetros</h2>
+          <div className="sim-section">
+            <label>Tipo de venda</label>
+            <div className="actions sim-choice">
+              <button type="button" className={modalidade==='negociada'?'primary':'secondary'} aria-pressed={modalidade==='negociada'} onClick={()=>atualizar('mode','price')}>Negociada</button>
+              <button type="button" className={modalidade==='tabelada'?'primary':'secondary'} aria-pressed={modalidade==='tabelada'} onClick={()=>atualizar('mode','negotiated')}>Tabelada</button>
             </div>
-          </>
-        )}
-      </section>
+            <p className="sim-hint">{modalidade==='negociada'?'Ajuste o prazo e a taxa para negociar a parcela.':'Informe diretamente o valor fixo da parcela.'}</p>
+            <label>Periodicidade</label>
+            <div className="actions sim-choice">
+              {['Mensal','Semanal','Diária'].map(v=><button key={v} type="button" className={periodo===v?'primary':'secondary'} aria-pressed={periodo===v} onClick={()=>atualizar('periodo',v)}>{v}</button>)}
+            </div>
+          </div>
+          <div className="sim-section">
+            <label>Nome do produto<input placeholder="Ex.: iPhone 13 128GB" value={sim.produto||''} onChange={e=>atualizar('produto',e.target.value)}/></label>
+            <div className="sim-input-pair">
+              {campoDinheiro('Custo (R$)','cost_cents')}
+              {campoDinheiro('Venda (R$)','price_cents')}
+            </div>
+            {campoDinheiro('Aparelho recebido na troca (R$)','trade_in_cents')}
+          </div>
+          <div className="sim-section">
+            <div className="sim-control-heading"><h3>Entrada total</h3><strong>{percentualEntrada.toFixed(1).replace('.',',')}%</strong></div>
+            {controle('Percentual da entrada total',percentualEntrada,0,100,1,definirEntradaPercentual,percentualEntrada.toFixed(1)+'%',venda<=0||troca>venda)}
+            <div className="sim-range-labels"><span>0%</span><span>35% sugerido</span><span>100%</span></div>
+            {atalhos([20,35,50,70],percentualEntrada,definirEntradaPercentual,'%','Percentuais de entrada')}
+            {campoDinheiro('Entrada em dinheiro (R$)','entry_cents')}
+            <div className="sim-entry-summary"><span>Entrada total</span><b>{reais(entradaTotal)}</b></div>
+            {troca>0&&<p className="sim-hint">A barra considera o valor da troca e ajusta apenas a entrada em dinheiro.</p>}
+            <label>Entrada diluída</label>
+            {atalhos([1,2,3],diluicao,v=>atualizar('diluicao',v),'x','Entrada diluída')}
+          </div>
+          <div className="sim-section">
+            <div className="sim-control-heading"><h3>Parcelas</h3><strong>{n}x</strong></div>
+            {controle('Quantidade de parcelas',n,1,18,1,v=>atualizar('count',v),n+' parcelas')}
+            <div className="sim-range-labels"><span>1x</span><span>18x</span></div>
+            {atalhos([1,3,6,9,12,15,18],n,v=>atualizar('count',v),'x','Quantidade de parcelas')}
+            <label>Quantidade de parcelas<input type="number" min="1" max="18" step="1" value={n} onChange={e=>atualizar('count',Math.round(limitar(e.target.value,1,18)))}/></label>
+            {modalidade==='negociada'&&<div className="sim-suggestion">
+              {campoDinheiro('Valor da parcela desejado (R$)','parcela_desejada_cents')}
+              <button type="button" className="primary" disabled={!sugestao||entradaInvalida} onClick={()=>{if(sugestao)setSim(anterior=>({...anterior,count:sugestao.quantidade,rate_pct:sugestao.taxa}))}}>Aplicar sugestão</button>
+              {sugestao&&!entradaInvalida?<p role="status">Sugestão: <b>{sugestao.quantidade}x de {reais(sugestao.parcela)}</b> a {sugestao.taxa.toFixed(2)}% por período.</p>:parcelaDesejada>0?<p role="status">Nenhuma combinação de 1 a 18 parcelas com juros de 0% a 20% encontrada. Revise os valores.</p>:null}
+            </div>}
+          </div>
+          <div className="sim-section">
+            {modalidade==='negociada'?<>
+              <div className="sim-control-heading"><h3>{rotuloJuros.replace(' (%)','')}</h3><strong>{taxa.toLocaleString('pt-BR',{maximumFractionDigits:2})}%</strong></div>
+              {controle(rotuloJuros,taxa,0,20,0.1,v=>atualizar('rate_pct',v),taxa+'%')}
+              <div className="sim-range-labels"><span>0%</span><span>20%</span></div>
+              {atalhos([3,5,8,10,12],taxa,v=>atualizar('rate_pct',v),'%','Taxas rápidas')}
+              <label>{rotuloJuros}<input type="number" min="0" max="100" step="0.01" value={sim.rate_pct} onChange={e=>atualizar('rate_pct',limitar(e.target.value,0,100))}/></label>
+              <p className="sim-hint">Ajuste rápido de 0% a 20%. Para outras taxas (até 100%), use o campo numérico. A taxa é por período, sem conversão automática.</p>
+            </>:campoDinheiro('Valor fixo da parcela (R$)','negotiated_installment_cents')}
+          </div>
+        </section>
 
-      <section className="panel">
-        <h2>Resultado da negociação</h2>
+        <div className="sim-results">
+          <div className="sim-key-metrics">
+            {indicador('Capital a recuperar após o ato',reais(fluxoEntrada.capitalInicial))}
+            {indicador('Lucro bruto projetado',reais(calculo.lucroBruto))}
+            {indicador('Payback estimado',fluxoEntrada.payback===null?'Não recuperado':fluxoEntrada.payback.toFixed(1).replace('.',',')+' '+unidadePeriodo)}
+          </div>
+          <section className="panel">
+            <h2>Detalhes da operação</h2>
+            <div className="sim-result-parcel"><div><small>Valor da parcela</small><strong>{reais(calculo.valorParcela)}</strong></div><div>{n}x · {periodo}</div></div>
+            <div className="sim-details-grid">
+              {indicador('Saldo financiado',reais(calculo.saldo))}
+              {indicador('Total de juros',reais(calculo.totalJuros))}
+              {indicador('Margem bruta',calculo.margem.toFixed(1).replace('.',',')+'%')}
+              {indicador('ROI projetado',fluxoEntrada.capitalInicial>0?(calculo.lucroBruto/fluxoEntrada.capitalInicial*100).toFixed(1).replace('.',',')+'%':'N/A')}
+            </div>
+            {modalidade==='tabelada'&&<p>Taxa implícita por período: <b>{calculo.jurosImplicitos.toFixed(2)}%</b></p>}
+            <h3>Recuperação do capital</h3>
+            <p className="sim-hint">{fluxoEntrada.payback===null?'O custo não é recuperado dentro do cronograma simulado.':fluxoEntrada.payback===0?'Custo recuperado no ato da negociação.':`Recuperação estimada no período ${Math.ceil(fluxoEntrada.payback)} (${fluxoEntrada.payback.toFixed(1)} ${unidadePeriodo}).`}</p>
+            <div className="sim-recovery-chart" aria-label="Recuperação acumulada do custo por período">
+              {fluxoEntrada.fluxo.map(item=><div className="sim-recovery-column" key={item.periodo} title={`Período ${item.periodo}: ${reais(item.recuperado)} do custo recuperados`}>
+                <div className={'sim-recovery-bar'+(item.acumulado>=custo?' recovered':'')} style={{height:`${custo>0? Math.max(2,item.recuperado/custo*118):118}px`}}/>
+                <small>{item.periodo}</small>
+              </div>)}
+            </div>
+            <div className="sim-chart-legend"><span><i/> Capital em recuperação</span><span><i className="recovered"/> Custo recuperado</span></div>
+          </section>
 
-        <div className="highlight">
-          {reais(calculo.valorParcela)}
-          <small> por parcela {periodo.toLowerCase()}</small>
+          <section className="panel">
+            <details className="sim-schedule">
+              <summary>Cronograma de recebimentos</summary>
+              <p>O aparelho recebido na troca é considerado no ato pelo valor informado. A entrada em dinheiro é dividida em {diluicao}x: a primeira parte no ato e as demais nos primeiros vencimentos.</p>
+              <div className="table-scroll"><table><thead><tr><th>Momento</th><th>Entrada em dinheiro</th><th>Parcela normal</th><th>Recebimento econômico acumulado</th></tr></thead><tbody>
+                <tr><td>No ato</td><td>{reais(fluxoEntrada.entradas[0])}</td><td>—</td><td>{reais(fluxoEntrada.recebimentoInicial)}</td></tr>
+                {fluxoEntrada.fluxo.map(item=><tr key={item.periodo}><td>Período {item.periodo}</td><td>{reais(item.entrada)}</td><td>{reais(item.parcela)}</td><td>{reais(item.acumulado)}</td></tr>)}
+              </tbody></table></div>
+            </details>
+            <p className="sim-hint">Simulação ilustrativa de juros simples. A diluição altera o momento dos recebimentos, não o valor total da entrada, os juros ou as parcelas normais. O ROI utiliza o capital a recuperar após o ato; o aparelho de troca é tratado como valor econômico, não como dinheiro em caixa. Não considera inadimplência, despesas, impostos ou desvalorização. O cronograma não é automaticamente transferido para contratos.</p>
+          </section>
         </div>
-
-        <div className="stats">
-          {indicador('Capital a recuperar após o ato', reais(fluxoEntrada.capitalInicial))}
-          {indicador('Lucro bruto projetado', reais(calculo.lucroBruto))}
-          {indicador('Saldo financiado', reais(calculo.saldo))}
-          {indicador('Total de juros', reais(calculo.totalJuros))}
-          {indicador('Total da negociação', reais(calculo.totalRecebido))}
-          {indicador('ROI projetado (sobre capital inicial)', fluxoEntrada.capitalInicial > 0 ? `${(calculo.lucroBruto / fluxoEntrada.capitalInicial * 100).toFixed(1)}%` : 'N/A')}
-          {indicador('Margem bruta', `${calculo.margem.toFixed(1)}%`)}
-          {indicador(
-            'Payback estimado',
-            fluxoEntrada.payback === null ? 'Não recuperado no prazo' : `${fluxoEntrada.payback.toFixed(1)} períodos`
-          )}
-        </div>
-
-        {modalidade === 'tabelada' && (
-          <p>
-            Taxa implícita por período: {' '}
-            <b>{calculo.jurosImplicitos.toFixed(2)}%</b>
-          </p>
-        )}
-
-        <h3>Entrada diluída — cronograma</h3>
-        <p>O aparelho recebido na troca é considerado no ato pelo valor informado. A entrada em dinheiro é dividida em {diluicao}x: a primeira parte no ato e as demais nos primeiros vencimentos.</p>
-        <div className="table-scroll"><table><thead><tr><th>Momento</th><th>Entrada em dinheiro</th><th>Parcela normal</th><th>Recebimento econômico acumulado</th></tr></thead><tbody>
-          <tr><td>No ato</td><td>{reais(fluxoEntrada.entradas[0])}</td><td>—</td><td>{reais(fluxoEntrada.recebimentoInicial)}</td></tr>
-          {fluxoEntrada.fluxo.map(item => <tr key={item.periodo}><td>Período {item.periodo}</td><td>{reais(item.entrada)}</td><td>{reais(item.parcela)}</td><td>{reais(item.acumulado)}</td></tr>)}
-        </tbody></table></div>
-        <h3>Recuperação do capital</h3>
-        <p>{fluxoEntrada.payback === null
-          ? 'O custo não é recuperado dentro do cronograma simulado.'
-          : fluxoEntrada.payback === 0
-            ? 'Custo recuperado no ato da negociação.'
-            : `Recuperação estimada no período ${Math.ceil(fluxoEntrada.payback)} (${fluxoEntrada.payback.toFixed(1)} períodos), considerando todos os recebimentos previstos.`}</p>
-        <div style={{display:'flex',alignItems:'flex-end',gap:8,minHeight:150,overflowX:'auto',padding:'12px 0'}}>
-          {fluxoEntrada.fluxo.map(item => <div key={item.periodo}
-            title={`Período ${item.periodo}: ${reais(item.recuperado)} do custo recuperados`}
-            style={{flex:'1 0 28px',display:'flex',flexDirection:'column',alignItems:'center',gap:6}}>
-            <div style={{height:Math.max(5,custo > 0 ? item.recuperado / custo * 110 : 110),width:'75%',borderRadius:'5px 5px 0 0',background:'#29d3b1'}}/>
-            <small>{item.periodo}</small>
-          </div>)}
-        </div>
-        <p><small>Simulação ilustrativa de juros simples. A diluição altera o momento dos recebimentos, não o valor total da entrada, os juros ou o valor das parcelas normais. O ROI utiliza o capital a recuperar após o ato; o aparelho de troca é tratado como valor econômico, não como dinheiro em caixa. Não considera inadimplência, despesas operacionais, impostos ou desvalorização do aparelho recebido. O cronograma não é automaticamente transferido para contratos.</small></p>
-
-        <div className="actions" style={{flexWrap:'wrap',marginBottom:14}}>
-          {allowed('Contratos')&&<button type="button" className="primary" onClick={transferirParaContrato}>Gerar contrato — preencher rascunho</button>}
-        </div>
-        <button
-          type="button"
-          className="primary"
-          onClick={() => window.open(
-            'https://wa.me/?text=' + encodeURIComponent(mensagem),
-            '_blank',
-            'noopener,noreferrer'
-          )}
-        >
-          Compartilhar proposta pelo WhatsApp
-          <ExternalLink size={15}/>
-        </button>
-      </section>
+      </div>
     </div>
   );
 })()}
