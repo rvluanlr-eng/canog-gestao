@@ -73,6 +73,7 @@ def staff_route(path,method,p):
  if path=='/installments' and method=='GET': return bool(p & {'finance','collections','contracts','dashboard'})
  if path.startswith('/installments/'): return 'finance' in p
  if path.startswith('/collections/'): return 'collections' in p
+ if path=='/operations/repair-devices' and method=='GET': return 'maintenance' in p
  if path=='/operations' and method=='GET': return bool(p & OPERATIONS_READ)
  if path=='/operations/products' or path.startswith('/operations/products/'): return 'retail' in p
  if path.startswith('/operations/orders/'):
@@ -82,6 +83,7 @@ def staff_route(path,method,p):
   if len(parts)==4 and method=='PUT': return 'maintenance' in p
   # The handler additionally checks the stored order kind before allowing an action.
   if len(parts)==5 and parts[4]=='action' and method=='POST': return bool(p & {'retail','maintenance'})
+  if len(parts)==5 and parts[4]=='device' and method=='PATCH': return 'maintenance' in p
   return False
  if path=='/dashboard' or path.startswith('/dashboard/'): return 'dashboard' in p
  if path.startswith('/reports/'): return 'reports' in p
@@ -504,18 +506,58 @@ class DeviceEdit(DeviceMetadata):
  capacity:Optional[str]=Field(default=None,max_length=60)
  status:Optional[str]=None
 
-def device_links(s,u,d):
- statuses=s.scalars(select(Contract.status).where(Contract.tenant_id==u.tenant_id,Contract.device_id==d.id)).all()
+# The device's stored status is its inventory/financial state. Open links
+# take precedence in the status shown to users, without losing the stored state.
+def device_links(s,u,d,exclude_contract_id=None):
+ q=select(Contract.status).where(Contract.tenant_id==u.tenant_id,Contract.device_id==d.id)
+ if exclude_contract_id:q=q.where(Contract.id!=exclude_contract_id)
+ statuses=s.scalars(q).all()
  trade=s.scalar(select(TradeIn.id).where(TradeIn.tenant_id==u.tenant_id,TradeIn.device_id==d.id).limit(1))
  return statuses,bool(trade)
 
-def device_flags(s,u,d):
- statuses,trade=device_links(s,u,d)
- return {'can_edit_full':not trade and all(x=='draft' for x in statuses) and d.status in DEVICE_MANUAL_STATUSES, 'can_delete':not statuses and not trade and d.status in DEVICE_MANUAL_STATUSES, 'can_toggle':not any(x in ('draft','active') for x in statuses) and d.status in DEVICE_MANUAL_STATUSES}
+def repair_links(s,u,d):
+ states=s.scalars(select(RepairOrder.status).where(RepairOrder.tenant_id==u.tenant_id,RepairOrder.inventory_device_id==d.id,RepairOrder.kind=='repair')).all()
+ return any(state not in ('paid','cancelled') for state in states),bool(states)
+
+def effective_status(d,statuses,repair_open):
+ if repair_open:return 'maintenance','repair'
+ if any(x in ('draft','active') for x in statuses):return 'rented','contract'
+ return d.status,'manual'
+
+def device_effective_status(s,u,d,exclude_contract_id=None):
+ statuses,_=device_links(s,u,d,exclude_contract_id)
+ repair_open,_=repair_links(s,u,d)
+ return effective_status(d,statuses,repair_open)[0]
+
+def device_flags(s,u,d,links=None,repairs=None):
+ statuses,trade=device_links(s,u,d) if links is None else links
+ repair_open,repair_history=repair_links(s,u,d) if repairs is None else repairs
+ manual=d.status in DEVICE_MANUAL_STATUSES
+ return {'can_edit_full':not trade and not repair_open and all(x=='draft' for x in statuses) and manual,
+         'can_delete':not statuses and not trade and not repair_history and manual,
+         'can_toggle':not repair_open and not any(x in ('draft','active') for x in statuses) and manual}
+
+def device_rows(s,u):
+ all_devices=s.scalars(select(Device).where(Device.tenant_id==u.tenant_id)).all()
+ contracts_by_device={}
+ for device_id,status in s.execute(select(Contract.device_id,Contract.status).where(Contract.tenant_id==u.tenant_id)):
+  contracts_by_device.setdefault(device_id,[]).append(status)
+ trade_ids=set(s.scalars(select(TradeIn.device_id).where(TradeIn.tenant_id==u.tenant_id)).all())
+ repair_history=set(); repair_open=set()
+ for device_id,status in s.execute(select(RepairOrder.inventory_device_id,RepairOrder.status).where(RepairOrder.tenant_id==u.tenant_id,RepairOrder.kind=='repair',RepairOrder.inventory_device_id.is_not(None))):
+  repair_history.add(device_id)
+  if status not in ('paid','cancelled'):repair_open.add(device_id)
+ result=[]
+ for d in all_devices:
+  statuses=contracts_by_device.get(d.id,[])
+  status,source=effective_status(d,statuses,d.id in repair_open)
+  result.append({'id':d.id,'model':d.model,'imei':d.imei,'cost_cents':d.cost_cents,'sale_price_cents':d.sale_price_cents,'status':status,'status_source':source,'capacity':d.capacity,'color':d.color,'serial_number':d.serial_number,'battery_health':d.battery_health,
+                 **device_flags(s,u,d,(statuses,d.id in trade_ids),(d.id in repair_open,d.id in repair_history))})
+ return result
 
 @app.get('/devices')
 def devices(u:User=Depends(actor),s:Session=Depends(db)):
- return [{'id':d.id,'model':d.model,'imei':d.imei,'cost_cents':d.cost_cents,'sale_price_cents':d.sale_price_cents,'status':d.status,'capacity':d.capacity,'color':d.color,'serial_number':d.serial_number,'battery_health':d.battery_health,**device_flags(s,u,d)} for d in s.scalars(select(Device).where(Device.tenant_id==u.tenant_id)).all()]
+ return device_rows(s,u)
 @app.post('/devices',status_code=201)
 def add_device(body:DeviceIn,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
@@ -550,7 +592,7 @@ def add_contract(body:ContractIn,u:User=Depends(actor),s:Session=Depends(db)):
  validate_parties(s,u,body.customer_id,body.guarantor_id)
  d=s.scalar(select(Device).where(Device.id==body.device_id,Device.tenant_id==u.tenant_id).with_for_update())
  if not d: raise HTTPException(404,'Aparelho não encontrado')
- if d.status!='available': raise HTTPException(409,'Aparelho indisponível')
+ if device_effective_status(s,u,d)!='available': raise HTTPException(409,'Aparelho indisponível: já vinculado, em manutenção ou fora do estoque disponível')
  c=Contract(tenant_id=u.tenant_id,**body.model_dump());s.add(c);s.flush();audit(s,u,'contract.draft_created',c.id);s.commit();return {'id':c.id,'status':c.status}
 @app.patch('/contracts/{contract_id}/document-review')
 def review(contract_id:str,body:DocsIn,u:User=Depends(actor),s:Session=Depends(db)):
@@ -562,7 +604,8 @@ def review(contract_id:str,body:DocsIn,u:User=Depends(actor),s:Session=Depends(d
 @app.post('/contracts/{contract_id}/activate')
 def activate(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
- c=scoped(s,Contract,contract_id,u)
+ c=s.scalar(select(Contract).where(Contract.id==contract_id,Contract.tenant_id==u.tenant_id).with_for_update())
+ if not c: raise HTTPException(404,'Registro não encontrado')
  if c.status!='draft': raise HTTPException(409,'Contrato não está em rascunho')
  if os.getenv('APP_ENV','development').lower()=='production':
   template=pathlib.Path(__file__).parent/'contract_template.txt'
@@ -578,9 +621,9 @@ def activate(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
  approved={kind for kind,item in latest.items() if item.status=='approved'}
  missing=REQUIRED_DOCUMENTS-approved
  if missing: raise HTTPException(409,{'message':'Documentação obrigatória não aprovada','missing':sorted(missing)})
- d=scoped(s,Device,c.device_id,u)
- if d.status!='available': raise HTTPException(409,'Aparelho indisponível')
- if s.scalar(select(Contract).where(Contract.tenant_id==u.tenant_id,Contract.device_id==d.id,Contract.status=='active')): raise HTTPException(409,'Aparelho já locado')
+ d=s.scalar(select(Device).where(Device.id==c.device_id,Device.tenant_id==u.tenant_id).with_for_update())
+ if not d: raise HTTPException(404,'Aparelho não encontrado')
+ if device_effective_status(s,u,d,exclude_contract_id=c.id)!='available': raise HTTPException(409,'Aparelho indisponível: confira outras associações ou O.S. abertas')
  if c.trade_in_cents and not s.scalar(select(TradeIn).where(TradeIn.tenant_id==u.tenant_id,TradeIn.contract_id==c.id)): raise HTTPException(409,'Cadastrar aparelho recebido como entrada')
  if not c.first_due: raise HTTPException(409,'Primeiro vencimento obrigatório')
  for i in range(c.installments_count):
@@ -606,15 +649,16 @@ class ContractEditIn(BaseModel):
 @app.patch('/contracts/{contract_id}')
 def edit_contract(contract_id:str,b:ContractEditIn,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
- c=scoped(s,Contract,contract_id,u)
+ c=s.scalar(select(Contract).where(Contract.id==contract_id,Contract.tenant_id==u.tenant_id).with_for_update())
+ if not c: raise HTTPException(404,'Registro não encontrado')
  if c.status not in ('draft','active'): raise HTTPException(409,'Contrato encerrado: edição bloqueada para preservar o encerramento')
  validate_parties(s,u,b.customer_id,b.guarantor_id,c.id)
- device=s.scalar(select(Device).where(Device.id==b.device_id,Device.tenant_id==u.tenant_id).with_for_update())
- if not device: raise HTTPException(404,'Aparelho não encontrado')
+ locked={d.id:d for d in s.scalars(select(Device).where(Device.tenant_id==u.tenant_id,Device.id.in_({c.device_id,b.device_id})).order_by(Device.id).with_for_update()).all()}
+ device=locked.get(b.device_id);old=locked.get(c.device_id)
+ if not device or not old: raise HTTPException(404,'Aparelho não encontrado')
  if device.id!=c.device_id:
-  if device.status!='available' or s.scalar(select(Contract).where(Contract.tenant_id==u.tenant_id,Contract.device_id==device.id,Contract.status=='active')): raise HTTPException(409,'Aparelho indisponível')
+  if device_effective_status(s,u,device)!='available': raise HTTPException(409,'Aparelho indisponível')
   if c.status=='active':
-   old=scoped(s,Device,c.device_id,u)
    old.status='available';device.status='rented'
  rows=s.scalars(select(Installment).where(Installment.tenant_id==u.tenant_id,Installment.contract_id==c.id).with_for_update()).all()
  financial_changed=(b.installments_count!=c.installments_count or b.installment_cents!=c.installment_cents or (b.first_due.date() if b.first_due else None)!=(c.first_due.date() if c.first_due else None))
@@ -957,6 +1001,22 @@ def contract_pdf(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
 
 class ReasonIn(BaseModel):
  reason:str=Field(min_length=8,max_length=500)
+
+@app.post('/contracts/{contract_id}/cancel-draft')
+def cancel_draft(contract_id:str,b:ReasonIn,u:User=Depends(actor),s:Session=Depends(db)):
+ c=s.scalar(select(Contract).where(Contract.id==contract_id,Contract.tenant_id==u.tenant_id).with_for_update())
+ if not c:raise HTTPException(404,'Contrato não encontrado')
+ if c.status!='draft':raise HTTPException(409,'Apenas rascunhos podem ser cancelados por esta ação')
+ if c.signed_at or c.delivered_at:raise HTTPException(409,'Contrato com assinatura ou entrega registrada: não é possível cancelar como rascunho')
+ if s.scalar(select(TradeIn.id).where(TradeIn.tenant_id==u.tenant_id,TradeIn.contract_id==c.id)) or s.scalar(select(Installment.id).where(Installment.tenant_id==u.tenant_id,Installment.contract_id==c.id).limit(1)):
+  raise HTTPException(409,'Rascunho possui troca ou parcelas vinculadas; revise antes de cancelar')
+ d=s.scalar(select(Device).where(Device.id==c.device_id,Device.tenant_id==u.tenant_id).with_for_update())
+ if not d:raise HTTPException(404,'Aparelho não encontrado')
+ if len(b.reason.strip())<8:raise HTTPException(422,'Informe um motivo com pelo menos 8 caracteres')
+ c.status='cancelled';s.flush()
+ state=device_effective_status(s,u,d)
+ audit(s,u,'contract.draft_cancelled:'+b.reason.strip()[:45],c.id);s.commit()
+ return {'status':'cancelled','device_status':state}
 
 @app.post('/installments/{installment_id}/reverse')
 def reverse_payment(installment_id:str,b:ReasonIn,u:User=Depends(actor),s:Session=Depends(db)):
@@ -1369,9 +1429,11 @@ class CloseIn(BaseModel):
 @app.post('/contracts/{contract_id}/close')
 def close_contract(contract_id:str,b:CloseIn,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'):raise HTTPException(403,'Apenas administrador')
- c=scoped(s,Contract,contract_id,u)
+ c=s.scalar(select(Contract).where(Contract.id==contract_id,Contract.tenant_id==u.tenant_id).with_for_update())
+ if not c:raise HTTPException(404,'Contrato não encontrado')
  if c.status!='active':raise HTTPException(409,'Contrato não está ativo')
- device=scoped(s,Device,c.device_id,u)
+ device=s.scalar(select(Device).where(Device.id==c.device_id,Device.tenant_id==u.tenant_id).with_for_update())
+ if not device:raise HTTPException(404,'Aparelho não encontrado')
  if b.action=='acquire':
   pending=s.scalar(select(Installment).where(Installment.tenant_id==u.tenant_id,Installment.contract_id==c.id,Installment.status!='paid'))
   if pending:raise HTTPException(409,'Existem parcelas não quitadas')
@@ -1379,8 +1441,9 @@ def close_contract(contract_id:str,b:CloseIn,u:User=Depends(actor),s:Session=Dep
   c.status='acquired';device.status='sold'
  else:
   c.status='returned';device.status='available'
+ s.flush();state=device_effective_status(s,u,device)
  audit(s,u,'contract.'+c.status,c.id);s.commit()
- return {'status':c.status,'device_status':device.status}
+ return {'status':c.status,'device_status':state}
 
 @app.get('/audit')
 def audit_log(u:User=Depends(actor),s:Session=Depends(db)):
@@ -1639,7 +1702,7 @@ async def confirm_history(file:UploadFile=File(...),u:User=Depends(actor),s:Sess
  for x in new_sales:
   if x['imei'] not in devices:raise HTTPException(409,'IMEI não encontrado: '+x['imei'])
   if len(names.get(norm(x['customer']),[]))>1:raise HTTPException(409,'Clientes homônimos: '+x['customer'])
-  if devices[x['imei']].status not in ('available','rented','sold'):
+  if device_effective_status(s,u,devices[x['imei']]) not in ('available','rented','sold'):
    raise HTTPException(409,'Situação do aparelho incompatível: '+x['imei'])
   other=s.scalar(select(Contract).where(Contract.tenant_id==u.tenant_id,Contract.device_id==devices[x['imei']].id))
   if other:raise HTTPException(409,'Aparelho já vinculado a outro contrato: '+x['imei'])
@@ -1683,7 +1746,7 @@ async def confirm_history(file:UploadFile=File(...),u:User=Depends(actor),s:Sess
 
 # New modules use the same authenticated tenant and database.
 from operations import install as install_operations
-install_operations(app, Base, engine, db, actor, User, audit, write_private, read_private, file_signature_ok, permissions_for, CONSOLIDATED_OPERATIONS)
+RepairOrder=install_operations(app, Base, engine, db, actor, User, audit, write_private, read_private, file_signature_ok, permissions_for, CONSOLIDATED_OPERATIONS, Device, device_rows)
 
 # Temporary technical reset: disabled unless explicitly enabled in Render.
 class OperationalResetIn(BaseModel):

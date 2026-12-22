@@ -1,5 +1,5 @@
 """Tenant-scoped retail and repair operations; amounts in integer cents."""
-from sqlalchemy import Column, String, Integer, Text, ForeignKey, select, UniqueConstraint
+from sqlalchemy import Column, String, Integer, Text, ForeignKey, select, UniqueConstraint, inspect, text
 from pydantic import BaseModel, Field
 from fastapi import Depends, HTTPException, UploadFile, File
 from fastapi.responses import Response
@@ -8,7 +8,7 @@ from xml.sax.saxutils import escape
 from datetime import datetime, timezone
 import uuid, json
 
-def install(app, Base, engine, db, actor, User, audit, write_private, read_private, file_signature_ok):
+def install(app, Base, engine, db, actor, User, audit, write_private, read_private, file_signature_ok, permissions_for, consolidated_modules, Device, device_rows):
  def uid(): return str(uuid.uuid4())
  class Product(Base):
   __tablename__='retail_products'
@@ -26,6 +26,7 @@ def install(app, Base, engine, db, actor, User, audit, write_private, read_priva
   __tablename__='retail_orders'
   id=Column(String(36),primary_key=True,default=uid); tenant_id=Column(String(36),index=True,nullable=False)
   kind=Column(String(20)); status=Column(String(40)); customer=Column(String(160)); phone=Column(String(40)); device=Column(String(160)); details=Column(Text); diagnosis=Column(Text); technician=Column(String(160)); deadline=Column(String(40)); warranty=Column(String(160)); items=Column(Text); labor=Column(Integer); discount=Column(Integer); total=Column(Integer); cost=Column(Integer); payment=Column(String(40)); created=Column(String(40)); paid_at=Column(String(40)); reason=Column(Text)
+  inventory_device_id=Column(String(36),nullable=True,index=True)
  class RepairPhoto(Base):
   __tablename__='repair_photos'
   id=Column(String(36),primary_key=True,default=uid); tenant_id=Column(String(36),nullable=False,index=True)
@@ -62,6 +63,7 @@ def install(app, Base, engine, db, actor, User, audit, write_private, read_priva
  class Line(BaseModel):
   product_id:str; quantity:int=Field(gt=0,le=1000)
  class OrderIn(BaseModel):
+  inventory_device_id:str|None=Field(default=None,max_length=36)
   customer:str=''; phone:str=''; device:str=''; details:str=''; diagnosis:str=''; technician:str=''; deadline:str=''; warranty:str=''; items:list[Line]=Field(default_factory=list,max_length=100); labor:int=Field(default=0,ge=0,le=100000000); discount:int=Field(default=0,ge=0,le=100000000)
  class Action(BaseModel):
   status:str; payment:str=''; reason:str=''
@@ -73,11 +75,28 @@ def install(app, Base, engine, db, actor, User, audit, write_private, read_priva
   if not x: raise HTTPException(404,'Registro não encontrado')
   return x
  def dump(x): return {c.name:getattr(x,c.name) for c in x.__table__.columns if c.name!='tenant_id'}
+ def order_view(x,u):
+  data=dump(x)
+  # Maintenance can quote prices, without receiving purchase costs or profit data.
+  if x.kind=='repair' and not permissions_for(u) & consolidated_modules:
+   data.pop('cost',None)
+   data['items']=json.dumps([{k:v for k,v in line.items() if k!='cost'} for line in json.loads(x.items or '[]')],ensure_ascii=False)
+  return data
+ def require_order_permission(u,x):
+  needed={'sale':'retail','repair':'maintenance'}.get(x.kind)
+  if needed not in permissions_for(u): raise HTTPException(403,'Permissão insuficiente')
  def move(s,u,p,n,reason,ref=None):
   if not n or p.stock+n<0: raise HTTPException(422,'Movimentação inválida ou estoque insuficiente: '+p.name)
   p.stock+=n; s.add(Entry(tenant_id=u.tenant_id,product_id=p.id,quantity=n,reason=reason,reference=ref,created=now()))
  @app.on_event('startup')
- def tables(): Base.metadata.create_all(engine,tables=[Product.__table__,Entry.__table__,Order.__table__,CashSession.__table__,CashMovement.__table__,PaymentSplit.__table__,RepairPhoto.__table__])
+ def tables():
+  Base.metadata.create_all(engine,tables=[Product.__table__,Entry.__table__,Order.__table__,CashSession.__table__,CashMovement.__table__,PaymentSplit.__table__,RepairPhoto.__table__])
+  with engine.begin() as conn:
+   if engine.dialect.name=='postgresql':
+    conn.execute(text('ALTER TABLE retail_orders ADD COLUMN IF NOT EXISTS inventory_device_id VARCHAR(36)'))
+   elif 'inventory_device_id' not in {c['name'] for c in inspect(conn).get_columns('retail_orders')}:
+    conn.execute(text('ALTER TABLE retail_orders ADD COLUMN inventory_device_id VARCHAR(36)'))
+   conn.execute(text('CREATE INDEX IF NOT EXISTS ix_retail_orders_inventory_device_id ON retail_orders (inventory_device_id)'))
  def cash_lock(s,u):
   # Serialize all cash actions for this operator on PostgreSQL.
   s.scalar(select(User).where(User.id==u.id).with_for_update())
@@ -126,9 +145,33 @@ def install(app, Base, engine, db, actor, User, audit, write_private, read_priva
   c=get(s,CashSession,u,id)
   if c.operator_id!=u.id and u.role!='admin': raise HTTPException(403,'Caixa de outro operador')
   return cash_summary(s,c)
+ @app.get('/operations/repair-devices')
+ def repair_devices(u:User=Depends(actor),s=Depends(db)):
+  if 'maintenance' not in permissions_for(u):raise HTTPException(403,'Permissão insuficiente')
+  return [{k:d[k] for k in ('id','model','imei','capacity','color','status','status_source')} for d in device_rows(s,u) if d['status']!='sold']
+ def lock_repair_devices(s,u,identifiers):
+  ids={x for x in identifiers if x}
+  if not ids:return {}
+  found={d.id:d for d in s.scalars(select(Device).where(Device.tenant_id==u.tenant_id,Device.id.in_(ids)).order_by(Device.id).with_for_update()).all()}
+  if set(found)!=ids:raise HTTPException(404,'Aparelho do estoque não encontrado')
+  return found
+ def check_repair_link(s,u,device_id,exclude_order=None):
+  q=select(Order.id).where(Order.tenant_id==u.tenant_id,Order.kind=='repair',Order.inventory_device_id==device_id,Order.status.notin_(['paid','cancelled']))
+  if exclude_order:q=q.where(Order.id!=exclude_order)
+  if s.scalar(q.limit(1)):raise HTTPException(409,'Este aparelho já possui uma O.S. aberta')
+ def canonical_device(d):
+  return (d.model[:120]+' · IMEI '+d.imei)[:160]
  @app.get('/operations')
  def listing(u:User=Depends(actor),s=Depends(db)):
-  return {'products':[dump(x) for x in rows(s,Product,u)],'orders':[dump(x) for x in rows(s,Order,u)],'movements':[dump(x) for x in rows(s,Entry,u)]}
+  p=permissions_for(u); consolidated=bool(p & consolidated_modules)
+  kinds={'sale','repair'} if consolidated else ({'sale'} if 'retail' in p else set()) | ({'repair'} if 'maintenance' in p else set())
+  orders=s.scalars(select(Order).where(Order.tenant_id==u.tenant_id,Order.kind.in_(kinds))).all()
+  products=[]
+  if 'retail' in p or consolidated:
+   products=[dump(x) for x in rows(s,Product,u)]
+  elif 'maintenance' in p:
+   products=[{k:getattr(x,k) for k in ('id','name','price','stock')} for x in rows(s,Product,u)]
+  return {'products':products,'orders':[order_view(x,u) for x in orders],'movements':[dump(x) for x in rows(s,Entry,u)] if 'retail' in p or consolidated else []}
  @app.get('/operations/orders/{id}/photos')
  def repair_photos(id:str,u:User=Depends(actor),s=Depends(db)):
   repair_order(s,u,id)
@@ -136,6 +179,7 @@ def install(app, Base, engine, db, actor, User, audit, write_private, read_priva
  def repair_order(s,u,id,lock=False):
   x=get(s,Order,u,id,lock)
   if x.kind!='repair': raise HTTPException(404,'Ordem de serviço não encontrada')
+  require_order_permission(u,x)
   return x
  def photos(s,u,id):
   return s.scalars(select(RepairPhoto).where(RepairPhoto.tenant_id==u.tenant_id,RepairPhoto.order_id==id).order_by(RepairPhoto.created)).all()
@@ -209,17 +253,45 @@ def install(app, Base, engine, db, actor, User, audit, write_private, read_priva
  @app.post('/operations/orders/{kind}')
  def order(kind:str,b:OrderIn,u:User=Depends(actor),s=Depends(db)):
   if kind=='sale': raise HTTPException(409,'Registre vendas exclusivamente pelo PDV.')
-  if kind not in ('sale','repair') or (kind=='sale' and (not b.items or b.labor)) or (kind=='repair' and not (b.customer.strip() and b.device.strip())): raise HTTPException(422,'Dados da operação incompletos')
-  x=Order(tenant_id=u.tenant_id,kind=kind,status='draft' if kind=='sale' else 'received',created=now()); quote(s,u,b,x); s.add(x); s.flush(); audit(s,u,'retail_order',x.id); s.commit(); return dump(x)
+  if 'maintenance' not in permissions_for(u): raise HTTPException(403,'Permissão insuficiente')
+  if kind!='repair' or not b.customer.strip() or not (b.device.strip() or b.inventory_device_id): raise HTTPException(422,'Dados da operação incompletos')
+  b.inventory_device_id=b.inventory_device_id or None
+  linked=lock_repair_devices(s,u,[b.inventory_device_id])
+  if b.inventory_device_id:
+   if linked[b.inventory_device_id].status=='sold':raise HTTPException(409,'Aparelho vendido: registre a O.S. como aparelho de terceiro')
+   check_repair_link(s,u,b.inventory_device_id)
+   b.device=canonical_device(linked[b.inventory_device_id])
+  x=Order(tenant_id=u.tenant_id,kind=kind,status='received',created=now()); quote(s,u,b,x); s.add(x); s.flush(); audit(s,u,'retail_order',x.id); s.commit(); return order_view(x,u)
  @app.put('/operations/orders/{id}')
  def edit_order(id:str,b:OrderIn,u:User=Depends(actor),s=Depends(db)):
   x=get(s,Order,u,id,True)
+  require_order_permission(u,x)
   if x.status not in ('draft','received','diagnosis','approval','waiting_parts'): raise HTTPException(409,'Orçamento bloqueado nesta etapa')
   if x.kind=='sale': raise HTTPException(409,'Vendas não podem ser editadas na gestão. Cancele o rascunho e utilize o PDV.')
-  quote(s,u,b,x); audit(s,u,'retail_order_edit',id); s.commit(); return dump(x)
+  if 'inventory_device_id' not in b.model_fields_set:b.inventory_device_id=x.inventory_device_id
+  b.inventory_device_id=b.inventory_device_id or None
+  linked=lock_repair_devices(s,u,[x.inventory_device_id,b.inventory_device_id])
+  if b.inventory_device_id:
+   if b.inventory_device_id!=x.inventory_device_id and linked[b.inventory_device_id].status=='sold':raise HTTPException(409,'Aparelho vendido: registre a O.S. como aparelho de terceiro')
+   check_repair_link(s,u,b.inventory_device_id,x.id)
+   b.device=canonical_device(linked[b.inventory_device_id])
+  if not b.customer.strip() or not b.device.strip():raise HTTPException(422,'Dados da operação incompletos')
+  quote(s,u,b,x); audit(s,u,'retail_order_edit',id); s.commit(); return order_view(x,u)
+ class RepairLinkIn(BaseModel):
+  inventory_device_id:str=Field(min_length=1,max_length=36)
+ @app.patch('/operations/orders/{id}/device')
+ def link_existing_repair(id:str,b:RepairLinkIn,u:User=Depends(actor),s=Depends(db)):
+  x=repair_order(s,u,id,True)
+  if x.status in ('paid','cancelled'):raise HTTPException(409,'O.S. encerrada')
+  if x.inventory_device_id:raise HTTPException(409,'Esta O.S. já está vinculada a um aparelho')
+  linked=lock_repair_devices(s,u,[b.inventory_device_id])
+  if linked[b.inventory_device_id].status=='sold':raise HTTPException(409,'Aparelho vendido: registre a O.S. como aparelho de terceiro')
+  check_repair_link(s,u,b.inventory_device_id,x.id)
+  x.inventory_device_id=b.inventory_device_id;x.device=canonical_device(linked[b.inventory_device_id])
+  audit(s,u,'repair_device_linked',x.id);s.commit();return order_view(x,u)
  @app.post('/operations/orders/{id}/action')
  def action(id:str,b:Action,u:User=Depends(actor),s=Depends(db)):
-  x=get(s,Order,u,id,True); old=x.status; new=b.status
+  x=get(s,Order,u,id,True); require_order_permission(u,x); old=x.status; new=b.status
   transitions={'draft':['paid','cancelled'],'received':['diagnosis','cancelled'],'diagnosis':['approval','cancelled'],'approval':['waiting_parts','repairing','cancelled'],'waiting_parts':['repairing','cancelled'],'repairing':['testing'],'testing':['ready','repairing'],'ready':['paid'],'paid':['refunded'] if x.kind=='sale' else []}
   if x.kind=='sale' and new=='paid': raise HTTPException(409,'Finalize vendas exclusivamente pelo PDV.')
   if new not in transitions.get(old,[]): raise HTTPException(409,'Transição não permitida')
@@ -241,9 +313,16 @@ def install(app, Base, engine, db, actor, User, audit, write_private, read_priva
   if (new=='repairing' and old in ('approval','waiting_parts')) or (new=='paid' and x.kind=='sale') or new=='refunded':
    for l in sorted(json.loads(x.items),key=lambda l:l['product_id']):
     p=get(s,Product,u,l['product_id'],True); move(s,u,p,l['quantity']*(1 if new=='refunded' else -1),new,id)
+  # Lock the associated stock device before changing whether this O.S. is open.
+  linked=lock_repair_devices(s,u,[x.inventory_device_id]) if x.kind=='repair' else {}
   x.status=new; x.reason=b.reason
-  if new=='paid': x.payment=b.payment; x.paid_at=now()
-  audit(s,u,'retail_'+new,id); s.commit(); return dump(x)
+  if new=='paid':
+   x.payment=b.payment; x.paid_at=now()
+   if x.inventory_device_id and linked[x.inventory_device_id].status=='maintenance':
+    # A completed repair resolves a prior manual maintenance marker. On
+    # cancellation preserve the manual marker, since the repair did not finish.
+    linked[x.inventory_device_id].status='available'
+  audit(s,u,'retail_'+new,id); s.commit(); return order_view(x,u)
 
  class Checkout(BaseModel):
   sale_id:uuid.UUID
@@ -314,3 +393,4 @@ def install(app, Base, engine, db, actor, User, audit, write_private, read_priva
    if existing:return receipt(s,u,existing)
    raise
   return receipt(s,u,x)
+ return Order
