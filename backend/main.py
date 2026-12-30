@@ -632,9 +632,27 @@ def activate(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
  c.status='active'; d.status='rented'; c.documents_approved=True
  audit(s,u,'contract.activated',c.id);s.commit()
  return {'id':c.id,'status':'active','installments_created':c.installments_count}
+def contract_document_issues(latest):
+ # Use the same required categories and latest-upload rule as activation/checklist.
+ issues=[]
+ for kind in sorted(REQUIRED_DOCUMENTS):
+  status=latest.get(kind)
+  if status=='approved': continue
+  issues.append({'kind':kind,'status':'missing' if kind not in latest else 'rejected' if status=='rejected' else 'pending'})
+ return issues
+
 @app.get('/contracts')
 def contracts(u:User=Depends(actor),s:Session=Depends(db)):
- return [{'id':c.id,'status':c.status,'customer_id':c.customer_id,'guarantor_id':c.guarantor_id,'device_id':c.device_id,'documents_approved':c.documents_approved,'installments_count':c.installments_count,'installment_cents':c.installment_cents,'entry_cents':c.entry_cents,'trade_in_cents':c.trade_in_cents,'residual_cents':c.residual_cents,'first_due':c.first_due.isoformat() if c.first_due else None} for c in s.scalars(select(Contract).where(Contract.tenant_id==u.tenant_id)).all()]
+ items=s.scalars(select(Contract).where(Contract.tenant_id==u.tenant_id)).all()
+ # Fetch metadata in one query, never the files themselves. Last upload wins.
+ latest_by_contract={}
+ if items:
+  rows=s.execute(select(Document.contract_id,Document.kind,Document.status).where(
+   Document.tenant_id==u.tenant_id,Document.kind.in_(REQUIRED_DOCUMENTS)
+  ).order_by(Document.created_at,Document.id))
+  for contract_id,kind,status in rows:
+   latest_by_contract.setdefault(contract_id,{})[kind]=status
+ return [{'id':c.id,'status':c.status,'customer_id':c.customer_id,'guarantor_id':c.guarantor_id,'device_id':c.device_id,'documents_approved':c.documents_approved,'installments_count':c.installments_count,'installment_cents':c.installment_cents,'entry_cents':c.entry_cents,'trade_in_cents':c.trade_in_cents,'residual_cents':c.residual_cents,'first_due':c.first_due.isoformat() if c.first_due else None,'document_issues':contract_document_issues(latest_by_contract.get(c.id,{}))} for c in items]
 class ContractEditIn(BaseModel):
  customer_id:str
  guarantor_id:Optional[str]=None
