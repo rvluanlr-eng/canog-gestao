@@ -718,6 +718,7 @@ if __name__=='__main__':
 
 # ---- CANOG Gestão integrated workflows ----
 REQUIRED_DOCUMENTS={'client_video','client_identity','client_residence','client_income','guarantor_identity','guarantor_residence','guarantor_income'}
+OPTIONAL_CONTRACT_DOCUMENTS={'signed_contract'}
 STORAGE=pathlib.Path(os.getenv('PRIVATE_STORAGE','./private_uploads')).resolve()
 MAX_UPLOAD=30*1024*1024
 ALLOWED={'application/pdf','image/jpeg','image/png','image/webp','video/mp4','video/quicktime'}
@@ -885,8 +886,10 @@ def documents(contract_id:str,u:User=Depends(actor),s:Session=Depends(db)):
 async def upload_document(contract_id:str,kind:str=Form(...),file:UploadFile=File(...),u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  c=scoped(s,Contract,contract_id,u)
- if c.status!='draft': raise HTTPException(409,'Upload somente em rascunhos')
- if kind not in REQUIRED_DOCUMENTS: raise HTTPException(422,'Categoria inválida')
+ optional=kind in OPTIONAL_CONTRACT_DOCUMENTS
+ if kind not in REQUIRED_DOCUMENTS and not optional: raise HTTPException(422,'Categoria inválida')
+ if c.status!='draft' and not optional: raise HTTPException(409,'Upload somente em rascunhos')
+ if kind=='signed_contract' and file.content_type not in ('application/pdf','image/jpeg','image/png','image/webp'): raise HTTPException(415,'Envie o contrato assinado em PDF ou imagem')
  if kind.endswith('video') and file.content_type not in ('video/mp4','video/quicktime'): raise HTTPException(415,'Vídeo obrigatório para esta categoria')
  if file.content_type not in ALLOWED: raise HTTPException(415,'Formato não permitido')
  raw=await file.read(MAX_UPLOAD+1)
@@ -894,13 +897,14 @@ async def upload_document(contract_id:str,kind:str=Form(...),file:UploadFile=Fil
  if not file_signature_ok(raw,file.content_type): raise HTTPException(415,'Conteúdo do arquivo não corresponde ao formato informado')
  suffix={ 'application/pdf':'.pdf','image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp','video/mp4':'.mp4','video/quicktime':'.mov'}[file.content_type]
  path=write_private(u.tenant_id,raw,suffix)
- d=Document(tenant_id=u.tenant_id,contract_id=contract_id,kind=kind,filename=(file.filename or 'arquivo')[:200],path=path,mime=file.content_type,uploaded_by=u.id)
+ d=Document(tenant_id=u.tenant_id,contract_id=contract_id,kind=kind,filename=(file.filename or 'arquivo')[:200],path=path,mime=file.content_type,uploaded_by=u.id,status='archived' if optional else 'pending')
  s.add(d);s.flush();audit(s,u,'document.uploaded',d.id);s.commit();return {'id':d.id,'status':d.status}
 
 @app.patch('/documents/{document_id}/review')
 def document_review(document_id:str,b:StatusIn,u:User=Depends(actor),s:Session=Depends(db)):
  if u.role not in ('admin','staff'): raise HTTPException(403,'Apenas administrador')
  d=scoped(s,Document,document_id,u)
+ if d.kind in OPTIONAL_CONTRACT_DOCUMENTS: raise HTTPException(409,'Documento arquivado não exige aprovação')
  if b.status not in ('approved','rejected'): raise HTTPException(422,'Status inválido')
  contract=scoped(s,Contract,d.contract_id,u)
  if contract.status!='draft': raise HTTPException(409,'Revisão somente antes da ativação')
