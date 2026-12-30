@@ -699,7 +699,7 @@ if __name__=='__main__':
  uvicorn.run(app,host='127.0.0.1',port=8000)
 
 # ---- CANOG Gestão integrated workflows ----
-REQUIRED_DOCUMENTS={'client_video','client_identity','client_residence','client_income','guarantor_video','guarantor_identity','guarantor_residence','guarantor_income'}
+REQUIRED_DOCUMENTS={'client_video','client_identity','client_residence','client_income','guarantor_identity','guarantor_residence','guarantor_income'}
 STORAGE=pathlib.Path(os.getenv('PRIVATE_STORAGE','./private_uploads')).resolve()
 MAX_UPLOAD=30*1024*1024
 ALLOWED={'application/pdf','image/jpeg','image/png','image/webp','video/mp4','video/quicktime'}
