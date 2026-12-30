@@ -4,7 +4,7 @@ import pdfWorker from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import './DocumentWorkspace.css';
 
 const safeTypes=new Set(['image/jpeg','image/png','image/webp','application/pdf','video/mp4','video/quicktime']);
-const statusLabel=status=>status==='approved'?'Aprovado':status==='rejected'?'Rejeitado':'Pendente de aprovação';
+const statusLabel=status=>status==='archived'?'Arquivado':status==='approved'?'Aprovado':status==='rejected'?'Rejeitado':'Pendente de aprovação';
 
 function PdfPage({pdf,page,zoom=1,onError}){
  const host=useRef(null),canvas=useRef(null);
@@ -69,7 +69,7 @@ function ExpandedViewer({document,preview,pdf,pdfError,error,onRetry,onClose,onD
  </dialog>;
 }
 
-export default function DocumentWorkspace({documents=[],categories,req,pathFor,download,onApprove,revision=0,loading=false}){
+export default function DocumentWorkspace({documents=[],categories,optionalKinds=[],req,pathFor,download,onApprove,revision=0,loading=false}){
  const [selected,setSelected]=useState(''),[preview,setPreview]=useState(null),[error,setError]=useState(''),[retry,setRetry]=useState(0),[pdf,setPdf]=useState(null),[pdfError,setPdfError]=useState(false),[approving,setApproving]=useState(false),[approvalError,setApprovalError]=useState('');
  const doc=documents.find(d=>d.id===selected);
  const filePath=doc?pathFor(doc):'';
@@ -129,7 +129,7 @@ export default function DocumentWorkspace({documents=[],categories,req,pathFor,d
       <button type="button" className="secondary canog-doc-action" onClick={()=>open(d)} aria-label={'Visualizar '+group.label+' — '+d.filename}><Eye size={15}/> Visualizar</button>
       <button type="button" className="secondary canog-doc-action" onClick={()=>download(pathFor(d),d.filename)} aria-label={'Baixar '+group.label+' — '+d.filename}><Download size={15}/> Baixar</button>
     </div>
-   </div>):<div className="canog-doc-row canog-doc-row-empty" key={'missing-'+group.kind}><div className="canog-doc-info"><strong>{group.label}</strong></div><span className="canog-doc-status">Não enviado</span><span className="canog-doc-actions" aria-hidden="true"/></div>)}
-   {doc&&<ExpandedViewer key={doc.id} document={doc} preview={currentPreview} pdf={pdf} pdfError={pdfError} error={error} onRetry={()=>setRetry(n=>n+1)} onClose={()=>setSelected('')} onDownload={()=>download(filePath,doc.filename)} onApprove={onApprove?approve:null} approving={approving} approvalError={approvalError}/>}
+   </div>):<div className="canog-doc-row canog-doc-row-empty" key={'missing-'+group.kind}><div className="canog-doc-info"><strong>{group.label}</strong></div><span className="canog-doc-status">{optionalKinds.includes(group.kind)?'Opcional — não enviado':'Não enviado'}</span><span className="canog-doc-actions" aria-hidden="true"/></div>)}
+   {doc&&<ExpandedViewer key={doc.id} document={doc} preview={currentPreview} pdf={pdf} pdfError={pdfError} error={error} onRetry={()=>setRetry(n=>n+1)} onClose={()=>setSelected('')} onDownload={()=>download(filePath,doc.filename)} onApprove={onApprove&&!optionalKinds.includes(doc.kind)?approve:null} approving={approving} approvalError={approvalError}/>}
  </section>;
 }
