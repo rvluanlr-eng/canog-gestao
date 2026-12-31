@@ -64,6 +64,10 @@ def staff_route(path,method,p):
  if path.startswith('/customers/'): return 'customers' in p
  if path.startswith('/devices/') and method in ('PATCH','DELETE'): return 'inventory' in p
  if path=='/devices': return bool(p & ({'inventory','contracts'} if method=='GET' else {'inventory'}))
+ if path=='/device-sales/customers': return method=='GET' and 'inventory' in p
+ if path=='/device-sales': return bool(p & {'inventory','finance','reports','dashboard'}) if method=='GET' else method=='POST' and 'inventory' in p
+ if path.startswith('/device-sales/payments/') and method=='POST': return 'finance' in p
+ if path.startswith('/device-sales/') and path.endswith('/refund') and method=='POST': return 'inventory' in p
  if path=='/contracts' and method=='GET': return bool(p & {'contracts','finance','collections','documents','dashboard'})
  if path.startswith('/contracts/') and path.endswith('/documents'): return 'documents' in p
  if path.startswith('/documents/'):
@@ -118,6 +122,43 @@ class Device(Base):
  battery_health:Mapped[Optional[int]]=mapped_column(Integer,nullable=True)
  status:Mapped[str]=mapped_column(String(25),default='available')
  __table_args__=(UniqueConstraint('tenant_id','imei'),)
+
+class DirectSale(Base):
+ __tablename__='direct_sales'
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=lambda:str(uuid.uuid4()))
+ tenant_id:Mapped[str]=mapped_column(ForeignKey('tenants.id'),index=True)
+ device_id:Mapped[str]=mapped_column(String(36),index=True)
+ device_name:Mapped[str]=mapped_column(String(300))
+ customer_id:Mapped[Optional[str]]=mapped_column(String(36),nullable=True)
+ buyer_name:Mapped[str]=mapped_column(String(160),default='')
+ buyer_phone:Mapped[str]=mapped_column(String(30),default='')
+ price_cents:Mapped[int]=mapped_column(Integer)
+ cost_cents:Mapped[int]=mapped_column(Integer)
+ status:Mapped[str]=mapped_column(String(20),default='completed')
+ created_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=lambda:datetime.now(timezone.utc))
+ created_by:Mapped[str]=mapped_column(String(36))
+ cancelled_at:Mapped[Optional[datetime]]=mapped_column(DateTime(timezone=True),nullable=True)
+ cancelled_by:Mapped[Optional[str]]=mapped_column(String(36),nullable=True)
+ cancel_reason:Mapped[str]=mapped_column(String(500),default='')
+
+class DirectSalePayment(Base):
+ __tablename__='direct_sale_payments'
+ id:Mapped[str]=mapped_column(String(36),primary_key=True,default=lambda:str(uuid.uuid4()))
+ tenant_id:Mapped[str]=mapped_column(ForeignKey('tenants.id'),index=True)
+ sale_id:Mapped[str]=mapped_column(ForeignKey('direct_sales.id'),index=True)
+ group_number:Mapped[int]=mapped_column(Integer)
+ method:Mapped[str]=mapped_column(String(20))
+ number:Mapped[int]=mapped_column(Integer)
+ installments:Mapped[int]=mapped_column(Integer)
+ amount_cents:Mapped[int]=mapped_column(Integer)
+ due_at:Mapped[Optional[date]]=mapped_column(nullable=True)
+ status:Mapped[str]=mapped_column(String(20))
+ paid_at:Mapped[Optional[datetime]]=mapped_column(DateTime(timezone=True),nullable=True)
+ confirmed_by:Mapped[Optional[str]]=mapped_column(String(36),nullable=True)
+ last_reversal_reason:Mapped[str]=mapped_column(String(500),default='')
+ last_reversed_at:Mapped[Optional[datetime]]=mapped_column(DateTime(timezone=True),nullable=True)
+ __table_args__=(UniqueConstraint('sale_id','group_number','number'),)
+
 class Contract(Base):
  __tablename__='contracts'
  id:Mapped[str]=mapped_column(String(36),primary_key=True,default=lambda:str(uuid.uuid4()))
@@ -406,6 +447,8 @@ def validate_production_startup():
  PersonRole.__table__.create(engine,checkfirst=True)
  StaffAccess.__table__.create(engine,checkfirst=True)
  PersonDocument.__table__.create(engine,checkfirst=True)
+ DirectSale.__table__.create(engine,checkfirst=True)
+ DirectSalePayment.__table__.create(engine,checkfirst=True)
  provision_store_owner()
 
 @app.get('/health')
@@ -529,12 +572,13 @@ def device_effective_status(s,u,d,exclude_contract_id=None):
  repair_open,_=repair_links(s,u,d)
  return effective_status(d,statuses,repair_open)[0]
 
-def device_flags(s,u,d,links=None,repairs=None):
+def device_flags(s,u,d,links=None,repairs=None,sales_history=None):
  statuses,trade=device_links(s,u,d) if links is None else links
  repair_open,repair_history=repair_links(s,u,d) if repairs is None else repairs
  manual=d.status in DEVICE_MANUAL_STATUSES
- return {'can_edit_full':not trade and not repair_open and all(x=='draft' for x in statuses) and manual,
-         'can_delete':not statuses and not trade and not repair_history and manual,
+ sold_history=bool(s.scalar(select(DirectSale.id).where(DirectSale.tenant_id==u.tenant_id,DirectSale.device_id==d.id).limit(1))) if sales_history is None else sales_history
+ return {'can_edit_full':not sold_history and not trade and not repair_open and all(x=='draft' for x in statuses) and manual,
+         'can_delete':not sold_history and not statuses and not trade and not repair_history and manual,
          'can_toggle':not repair_open and not any(x in ('draft','active') for x in statuses) and manual}
 
 def device_rows(s,u):
@@ -543,6 +587,7 @@ def device_rows(s,u):
  for device_id,status in s.execute(select(Contract.device_id,Contract.status).where(Contract.tenant_id==u.tenant_id)):
   contracts_by_device.setdefault(device_id,[]).append(status)
  trade_ids=set(s.scalars(select(TradeIn.device_id).where(TradeIn.tenant_id==u.tenant_id)).all())
+ sale_history_ids=set(s.scalars(select(DirectSale.device_id).where(DirectSale.tenant_id==u.tenant_id)).all())
  repair_history=set(); repair_open=set()
  for device_id,status in s.execute(select(RepairOrder.inventory_device_id,RepairOrder.status).where(RepairOrder.tenant_id==u.tenant_id,RepairOrder.kind=='repair',RepairOrder.inventory_device_id.is_not(None))):
   repair_history.add(device_id)
@@ -552,7 +597,7 @@ def device_rows(s,u):
   statuses=contracts_by_device.get(d.id,[])
   status,source=effective_status(d,statuses,d.id in repair_open)
   result.append({'id':d.id,'model':d.model,'imei':d.imei,'cost_cents':d.cost_cents,'sale_price_cents':d.sale_price_cents,'status':status,'status_source':source,'capacity':d.capacity,'color':d.color,'serial_number':d.serial_number,'battery_health':d.battery_health,
-                 **device_flags(s,u,d,(statuses,d.id in trade_ids),(d.id in repair_open,d.id in repair_history))})
+                 **device_flags(s,u,d,(statuses,d.id in trade_ids),(d.id in repair_open,d.id in repair_history),d.id in sale_history_ids)})
  return result
 
 @app.get('/devices')
@@ -779,6 +824,149 @@ class SimulateIn(BaseModel):
 class PortalSetup(BaseModel): customer_id:str; password:str=Field(min_length=10)
 class PortalLogin(BaseModel): cpf:str; password:str; tenant_id:str
 
+# Direct phone sales are independent of rental contracts and the accessories PDV.
+SALE_METHODS=('pix','cash','debit_card','credit_card','boleto','other')
+
+def br_day(dt=None):
+ value=dt or datetime.now(timezone.utc)
+ if value.tzinfo is None: value=value.replace(tzinfo=timezone.utc)
+ return value.astimezone(timezone(timedelta(hours=-3))).date()
+
+class DirectPaymentIn(BaseModel):
+ method:Literal['pix','cash','debit_card','credit_card','boleto','other']
+ amount_cents:int=Field(gt=0,le=2147483647,strict=True)
+ installments:int=Field(default=1,ge=1,le=60,strict=True)
+ first_due:Optional[date]=None
+
+class DirectSaleIn(BaseModel):
+ device_id:str=Field(min_length=1,max_length=36)
+ customer_id:Optional[str]=Field(default=None,max_length=36)
+ buyer_name:str=Field(default='',max_length=160)
+ buyer_phone:str=Field(default='',max_length=30)
+ price_cents:int=Field(gt=0,le=2147483647,strict=True)
+ payments:list[DirectPaymentIn]=Field(min_length=1,max_length=12)
+
+class DirectSaleRefundIn(BaseModel):
+ reason:str=Field(min_length=8,max_length=500)
+ confirmed:bool=False
+
+class DirectPaymentReverseIn(BaseModel):
+ reason:str=Field(min_length=8,max_length=500)
+
+def sale_payments_plan(body,today):
+ if sum(p.amount_cents for p in body.payments)!=body.price_cents:
+  raise HTTPException(422,'A soma das formas de pagamento deve ser igual ao valor da venda')
+ plan=[]
+ for group,p in enumerate(body.payments,1):
+  if p.method=='boleto':
+   if p.first_due is None or p.first_due<today:raise HTTPException(422,'Informe o primeiro vencimento do boleto a partir de hoje')
+   if p.amount_cents<p.installments:raise HTTPException(422,'Valor insuficiente para a quantidade de boletos')
+   regular,rest=divmod(p.amount_cents,p.installments)
+   for i in range(p.installments):
+    plan.append(dict(group_number=group,method=p.method,number=i+1,installments=p.installments,amount_cents=regular+(1 if i<rest else 0),due_at=month_add(p.first_due,i),status='pending'))
+  else:
+   if p.method!='credit_card' and p.installments!=1:raise HTTPException(422,'Somente cartão de crédito e boleto podem ser parcelados')
+   if p.first_due is not None:raise HTTPException(422,'Vencimento somente para boleto')
+   plan.append(dict(group_number=group,method=p.method,number=1,installments=p.installments,amount_cents=p.amount_cents,due_at=None,status='paid'))
+ return plan
+
+def direct_sale_payment_view(p):
+ return {'id':p.id,'method':p.method,'group_number':p.group_number,'number':p.number,'installments':p.installments,'amount_cents':p.amount_cents,'status':p.status,'due_at':p.due_at.isoformat() if p.due_at else None,'paid_at':p.paid_at.isoformat() if p.paid_at else None,'paid_date':br_day(p.paid_at).isoformat() if p.paid_at else None,'last_reversal_reason':p.last_reversal_reason or ''}
+
+def direct_sale_view(x,payments,include_phone=False,include_identity=True):
+ return {'id':x.id,'device_id':x.device_id,'device_name':x.device_name,'customer_id':x.customer_id if include_identity else None,'buyer_name':(x.buyer_name or 'Não identificado') if include_identity else 'Não exibido','buyer_phone':x.buyer_phone if include_phone else '', 'price_cents':x.price_cents,'cost_cents':x.cost_cents,'status':x.status,'created_at':x.created_at.isoformat(),'sale_date':br_day(x.created_at).isoformat(),'cancelled_at':x.cancelled_at.isoformat() if x.cancelled_at else None,'cancel_reason':x.cancel_reason or '', 'payments':[direct_sale_payment_view(p) for p in payments]}
+
+@app.get('/device-sales/customers')
+def direct_sale_customers(u:User=Depends(actor),s:Session=Depends(db)):
+ return [{'id':i,'name':name} for i,name in s.execute(select(Customer.id,Customer.name).where(Customer.tenant_id==u.tenant_id).order_by(Customer.name,Customer.id))]
+
+@app.get('/device-sales')
+def direct_sales(u:User=Depends(actor),s:Session=Depends(db)):
+ sales=s.scalars(select(DirectSale).where(DirectSale.tenant_id==u.tenant_id).order_by(DirectSale.created_at.desc(),DirectSale.id.desc())).all()
+ by_sale={}
+ if sales:
+  for p in s.scalars(select(DirectSalePayment).where(DirectSalePayment.tenant_id==u.tenant_id).order_by(DirectSalePayment.sale_id,DirectSalePayment.group_number,DirectSalePayment.number)):
+   by_sale.setdefault(p.sale_id,[]).append(p)
+ perms=permissions_for(u)
+ show_phone=bool(perms&{'inventory','finance'})
+ show_identity=bool(perms&{'inventory','finance','reports'})
+ return [direct_sale_view(x,by_sale.get(x.id,[]),show_phone,show_identity) for x in sales]
+
+@app.post('/device-sales',status_code=201)
+def create_direct_sale(b:DirectSaleIn,u:User=Depends(actor),s:Session=Depends(db)):
+ if 'inventory' not in permissions_for(u):raise HTTPException(403,'Permissão insuficiente')
+ today=br_day()
+ plan=sale_payments_plan(b,today)
+ d=s.scalar(select(Device).where(Device.tenant_id==u.tenant_id,Device.id==b.device_id).with_for_update())
+ if not d:raise HTTPException(404,'Aparelho não encontrado')
+ if device_effective_status(s,u,d)!='available':raise HTTPException(409,'Somente aparelhos disponíveis podem ser vendidos')
+ if s.scalar(select(DirectSale.id).where(DirectSale.tenant_id==u.tenant_id,DirectSale.device_id==d.id,DirectSale.status=='completed').limit(1)):
+  raise HTTPException(409,'Este aparelho já possui uma venda registrada')
+ buyer=b.buyer_name.strip();phone=b.buyer_phone.strip();customer_id=None
+ if b.customer_id:
+  c=scoped(s,Customer,b.customer_id,u);buyer=c.name;phone=c.phone or phone;customer_id=c.id
+ if any(p.method=='boleto' for p in b.payments) and not buyer:
+  raise HTTPException(422,'Informe o nome do comprador para acompanhar os boletos')
+ now=datetime.now(timezone.utc)
+ sale=DirectSale(tenant_id=u.tenant_id,device_id=d.id,device_name=' '.join(x for x in (d.model,d.capacity,d.color) if x)[:300],customer_id=customer_id,buyer_name=buyer,buyer_phone=phone,price_cents=b.price_cents,cost_cents=d.cost_cents,status='completed',created_at=now,created_by=u.id)
+ s.add(sale);s.flush()
+ payments=[]
+ for row in plan:
+  received=row['status']=='paid'
+  payment=DirectSalePayment(tenant_id=u.tenant_id,sale_id=sale.id,**row,paid_at=now if received else None,confirmed_by=u.id if received else None)
+  s.add(payment);payments.append(payment)
+ d.status='sold'
+ audit(s,u,'device_sale.created',sale.id);s.flush();result=direct_sale_view(sale,payments,True);s.commit();return result
+
+def locked_direct_payment(s,u,payment_id):
+ payment=s.scalar(select(DirectSalePayment).where(DirectSalePayment.tenant_id==u.tenant_id,DirectSalePayment.id==payment_id))
+ if not payment:raise HTTPException(404,'Parcela não encontrada')
+ sale=s.scalar(select(DirectSale).where(DirectSale.tenant_id==u.tenant_id,DirectSale.id==payment.sale_id).with_for_update())
+ if not sale or sale.status!='completed':raise HTTPException(409,'Venda estornada ou indisponível')
+ payment=s.scalar(select(DirectSalePayment).where(DirectSalePayment.tenant_id==u.tenant_id,DirectSalePayment.id==payment_id).with_for_update().execution_options(populate_existing=True))
+ if payment.method!='boleto':raise HTTPException(409,'Operação disponível apenas para boletos')
+ return payment
+
+@app.post('/device-sales/payments/{payment_id}/confirm')
+def direct_sale_confirm_payment(payment_id:str,u:User=Depends(actor),s:Session=Depends(db)):
+ if 'finance' not in permissions_for(u):raise HTTPException(403,'Permissão insuficiente')
+ p=locked_direct_payment(s,u,payment_id)
+ if p.status!='pending':raise HTTPException(409,'Parcela já processada')
+ p.status='paid';p.paid_at=datetime.now(timezone.utc);p.confirmed_by=u.id
+ audit(s,u,'device_sale.payment_confirmed',p.id);s.commit();return {'status':'paid'}
+
+@app.post('/device-sales/payments/{payment_id}/reverse')
+def direct_sale_reverse_payment(payment_id:str,b:DirectPaymentReverseIn,u:User=Depends(actor),s:Session=Depends(db)):
+ if 'finance' not in permissions_for(u):raise HTTPException(403,'Permissão insuficiente')
+ if len(b.reason.strip())<8:raise HTTPException(422,'Informe o motivo do estorno')
+ p=locked_direct_payment(s,u,payment_id)
+ if p.status!='paid':raise HTTPException(409,'Parcela ainda não recebida')
+ p.status='pending';p.last_reversal_reason=b.reason.strip();p.last_reversed_at=datetime.now(timezone.utc);p.paid_at=None;p.confirmed_by=None
+ audit(s,u,'device_sale.payment_reversed',p.id);s.commit();return {'status':'pending'}
+
+@app.post('/device-sales/{sale_id}/refund')
+def refund_direct_sale(sale_id:str,b:DirectSaleRefundIn,u:User=Depends(actor),s:Session=Depends(db)):
+ if 'inventory' not in permissions_for(u):raise HTTPException(403,'Permissão insuficiente')
+ if not b.confirmed or len(b.reason.strip())<8:raise HTTPException(422,'Informe o motivo e confirme a devolução física e financeira')
+ x=scoped(s,DirectSale,sale_id,u)
+ d=s.scalar(select(Device).where(Device.tenant_id==u.tenant_id,Device.id==x.device_id).with_for_update())
+ if not d:raise HTTPException(409,'Aparelho da venda não encontrado')
+ x=s.scalar(select(DirectSale).where(DirectSale.tenant_id==u.tenant_id,DirectSale.id==sale_id).with_for_update().execution_options(populate_existing=True))
+ if x.status!='completed':raise HTTPException(409,'Venda já estornada')
+ if device_effective_status(s,u,d)!='sold':raise HTTPException(409,'Situação do aparelho incompatível com o estorno')
+ payments=s.scalars(select(DirectSalePayment).where(DirectSalePayment.tenant_id==u.tenant_id,DirectSalePayment.sale_id==x.id).with_for_update()).all()
+ x.status='refunded';x.cancel_reason=b.reason.strip();x.cancelled_at=datetime.now(timezone.utc);x.cancelled_by=u.id
+ for p in payments:p.status='refunded' if p.status=='paid' else 'cancelled'
+ d.status='available'
+ audit(s,u,'device_sale.refunded',x.id);s.commit();return {'status':'refunded'}
+
+def device_sale_totals(s,tenant):
+ sales=s.scalars(select(DirectSale).where(DirectSale.tenant_id==tenant,DirectSale.status=='completed')).all()
+ pay=s.scalars(select(DirectSalePayment).join(DirectSale,DirectSale.id==DirectSalePayment.sale_id).where(DirectSalePayment.tenant_id==tenant,DirectSale.tenant_id==tenant,DirectSale.status=='completed')).all()
+ today=br_day()
+ return {'device_sales_count':len(sales),'device_sales_cents':sum(x.price_cents for x in sales),'device_sales_received_cents':sum(p.amount_cents for p in pay if p.status=='paid'),'device_sales_receivable_cents':sum(p.amount_cents for p in pay if p.status=='pending'),'device_sales_overdue_cents':sum(p.amount_cents for p in pay if p.status=='pending' and p.due_at and p.due_at<today),'device_sales_gross_margin_cents':sum(x.price_cents-x.cost_cents for x in sales)}
+
+
 @app.get('/dashboard/receipts')
 def dashboard_receipts(u:User=Depends(actor),s:Session=Depends(db)):
  historical=historical_finance(s,u.tenant_id)
@@ -798,7 +986,7 @@ def dashboard(u:User=Depends(actor),s:Session=Depends(db)):
   'received_cents':sum(p.amount_cents for p in installments if p.status=='paid' and p.id not in historical_finance(s,u.tenant_id))+sum(r.amount_cents for r in historical_finance(s,u.tenant_id).values()),
   'outstanding_cents':sum(p.amount_cents for p in open_ps),
   'overdue_count':sum(aware(p.due_at)<now for p in open_ps),
-  'pending_proofs':sum(p.status=='review' for p in open_ps)}
+  'pending_proofs':sum(p.status=='review' for p in open_ps),**device_sale_totals(s,u.tenant_id)}
 
 def simulate_financial_schedule(b:SimulateIn):
  """Transparent simulation: Price amortization OR manually negotiated fixed installments.
@@ -1108,7 +1296,7 @@ def financial_report(u:User=Depends(actor),s:Session=Depends(db)):
  'overdue_cents':sum(p.amount_cents for p in open_ps if (p.due_at.replace(tzinfo=timezone.utc) if p.due_at.tzinfo is None else p.due_at)<now),
  'invested_cents':sum(d.cost_cents for d in ds if d.status=='rented'),
  'contracts_by_status':{x:sum(c.status==x for c in cs) for x in ('draft','active','returned','acquired','cancelled')},
- 'disclaimer':'Recebimentos incluem apenas parcelas confirmadas. Entradas em dinheiro, trocas e despesas não estão conciliadas. Não interpretar recebimentos como lucro realizado.'}
+ 'disclaimer':'Os valores de locação incluem apenas parcelas confirmadas. Vendas diretas são discriminadas separadamente. Entradas de locação, trocas e despesas não estão conciliadas. Não interpretar recebimentos como lucro realizado.',**device_sale_totals(s,u.tenant_id)}
 
 @app.get('/reports/cost-recovery')
 def cost_recovery_report(u:User=Depends(actor),s:Session=Depends(db)):
@@ -1789,7 +1977,7 @@ def reset_operational(body:OperationalResetIn,u:User=Depends(actor),s:Session=De
  if not pw_verify(body.password,u.password_hash): raise HTTPException(403,'Senha incorreta')
  if body.confirmation!='APAGAR REGISTROS': raise HTTPException(400,'Confirmação incorreta')
  tenant=u.tenant_id
- names=['person_documents','retail_movements','retail_orders','retail_products','collection_events','historical_receipts','historical_sales','documents','device_inspections','contract_legal_details','trade_ins','installments','portal_credentials','person_roles','contracts','devices','customers']
+ names=['direct_sale_payments','direct_sales','person_documents','retail_movements','retail_orders','retail_products','collection_events','historical_receipts','historical_sales','documents','device_inspections','contract_legal_details','trade_ins','installments','portal_credentials','person_roles','contracts','devices','customers']
  tables=Base.metadata.tables
  actual=set(inspect(engine).get_table_names())
  if not set(names).issubset(actual) or actual-set(tables)-{'alembic_version'}:
