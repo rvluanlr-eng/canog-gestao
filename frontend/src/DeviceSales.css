@@ -1,0 +1,28 @@
+.canog-device-filters{margin:14px 0 20px}.canog-device-filter-grid{display:grid;grid-template-columns:minmax(180px,1.5fr) repeat(4,minmax(100px,1fr)) auto;gap:10px;align-items:end}
+.canog-device-filters p{margin:12px 0 0;font-size:12px;color:var(--muted)}.canog-device-filter-grid .secondary{width:auto}
+.canog-sale-small{display:inline-flex!important;align-items:center;justify-content:center;gap:5px;white-space:nowrap;width:auto!important;margin:0!important;padding:8px 10px!important;min-height:36px!important}
+.canog-sale-icon{display:inline-flex!important;align-items:center;justify-content:center;padding:8px!important;min-width:36px!important;width:auto!important;font-size:12px;margin:0!important}
+.canog-sale-dialog,.canog-device-sale-dialog{box-sizing:border-box}
+.canog-device-sale-dialog{position:fixed;inset:0;margin:auto;width:min(96vw,850px);height:auto;max-height:94dvh;max-width:none;overflow:hidden;padding:0;border:1px solid var(--line);border-radius:15px;background:var(--surface);color:var(--text)}
+.canog-device-sale-dialog[open]{display:flex;flex-direction:column}
+.canog-device-sale-dialog::backdrop{background:#040a1baf;backdrop-filter:blur(2px)}
+.canog-device-sale-dialog>header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:17px 22px;border-bottom:1px solid var(--line)}
+.canog-device-sale-dialog>header h2{font-size:20px;margin:0 0 5px}.canog-device-sale-dialog>header p{margin:0;font-size:12px;color:var(--muted)}
+.canog-device-sale-dialog>form{display:flex;flex-direction:column;overflow:hidden;min-height:0;margin:0}
+.canog-sale-body{overflow:auto;min-height:0;padding:18px 22px}.canog-sale-body h3{margin:20px 0 12px;font-size:15px}
+.canog-sale-overview{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;align-items:center;background:var(--surface2);border:1px solid var(--line);border-radius:10px;padding:13px}
+.canog-sale-overview>div,.canog-sale-payment-more>div{display:grid;gap:6px}.canog-sale-overview small,.canog-sale-payment small{font-size:11px;color:var(--muted)}.canog-sale-overview strong{font-size:17px;overflow-wrap:anywhere}
+.canog-sale-section-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:20px 0 10px}.canog-sale-section-head h3{margin:0}
+.canog-sale-payment{background:var(--surface2);border:1px solid var(--line);border-radius:10px;padding:12px;margin:8px 0;display:grid;gap:10px}
+.canog-sale-payment-top{display:grid;grid-template-columns:1fr 1fr auto;gap:9px;align-items:end}
+.canog-sale-payment-more{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;align-items:center}
+.canog-sale-payment-more>div{font-size:12px}.canog-sale-totals{display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:12px;padding:14px;background:var(--surface2);border:1px solid var(--line);border-radius:9px}
+.canog-sale-danger{color:var(--danger-text,#dc2626)!important}.canog-sale-ok{color:var(--success-text,#059669)}
+.canog-device-sale-dialog footer{display:flex;justify-content:flex-end;gap:10px;padding:13px 22px;background:var(--surface);border-top:1px solid var(--line)}
+.canog-device-sale-dialog footer button{width:auto;margin:0}
+.canog-sale-filter{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));gap:12px;align-items:end;margin:15px 0}.canog-sale-filter button{margin:0}
+.canog-sale-stats{grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr))!important}.canog-sale-table-actions{display:flex;gap:6px;flex-wrap:nowrap}.canog-sale-detail{padding:13px;margin:12px 0;background:var(--surface2);border:1px solid var(--line);border-radius:10px}
+@media(max-width:1200px){.canog-device-filter-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:720px){.canog-device-filter-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.canog-device-filter-grid>label:first-child{grid-column:1/-1}.canog-device-sale-dialog{width:100vw;max-height:100dvh;height:100dvh;border:0;border-radius:0}.canog-device-sale-dialog>header{padding:14px}.canog-sale-body{padding:14px;flex:1}.canog-device-sale-dialog>form{flex:1}.canog-sale-overview{grid-template-columns:1fr 1fr}.canog-sale-overview label{grid-column:1/-1;grid-row:1}.canog-sale-overview strong{font-size:15px}.canog-sale-payment-top{grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:6px}.canog-sale-payment-more{grid-template-columns:1fr 1fr}.canog-device-sale-dialog footer{padding:10px 12px}.canog-device-sale-dialog footer button{flex:1}}
+
+.canog-device-filter-grid label,.canog-sale-filter label,.canog-device-sale-dialog label{margin:0;min-width:0}
